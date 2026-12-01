@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "deckwatch-plugin-aws"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "deckwatch-plugin-sdk",
  "extism-pdk",

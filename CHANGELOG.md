@@ -7,6 +7,8 @@ history.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-01
+
 ### Upgrade notes
 - **Optional:** grant `iam:GetRolePolicy`, `s3:GetBucketVersioning`,
   `s3:GetBucketPublicAccessBlock`, `s3:GetLifecycleConfiguration` and
@@ -242,7 +244,8 @@ history.
 ### Added
 - Initial release: unified IAM role, RDS, S3, and AWS Backup snapshot scheduling. (#1)
 
-[Unreleased]: https://github.com/alexconrey/deckwatch-plugin-aws/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/alexconrey/deckwatch-plugin-aws/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/alexconrey/deckwatch-plugin-aws/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/alexconrey/deckwatch-plugin-aws/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/alexconrey/deckwatch-plugin-aws/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/alexconrey/deckwatch-plugin-aws/compare/v0.7.0...v0.7.1
