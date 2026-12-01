@@ -21,11 +21,14 @@ publish = false
 deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.2" }
 extism = "1.41"
 aws-config = { version = "1.13", features = ["behavior-version-latest"] }
-aws-sdk-backup = "1"
-aws-sdk-iam = "1.139"
-aws-sdk-rds = "1"
-aws-sdk-s3 = "1.161"
-aws-sdk-secretsmanager = "1"
-aws-sdk-sqs = "1"
+# The SDK crates' defaults minus `rustls`. That feature adds the legacy
+# hyper 0.14 client with rustls 0.21, which has advisories that 0.21 won't get
+# fixes for; `default-https-client` is the current client (hyper 1, rustls 0.23).
+aws-sdk-backup = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-iam = { version = "1.139", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-rds = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1.161", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
+aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-sqs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
