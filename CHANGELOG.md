@@ -43,7 +43,8 @@ history.
   in `wants_service_accounts`, and when removing a resource deletes a role,
   the plugin asks deckwatch to delete that role's ServiceAccount
   (`delete_kubernetes_resources`) instead of telling you to use `kubectl`.
-  deckwatch keeps a ServiceAccount that a workload still runs as.
+  deckwatch doesn't delete a ServiceAccount that a Deployment, CronJob or Job
+  in the namespace still uses.
 - **One module owns the workload identity.** `src/identity.rs` now holds role
   and ServiceAccount naming, every inline policy document, granting, and role
   cleanup, and RDS, S3, SQS, Secrets Manager and ECR go through it instead of

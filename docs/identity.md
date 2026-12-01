@@ -34,8 +34,10 @@ provisions the identity on its own, with no policy.
 - **deckwatch manages ServiceAccounts, not the plugin.** The plugin never emits a
   ServiceAccount manifest. It asks deckwatch to create one (or set the IRSA
   annotation on an existing one), and, once it has deleted the role, to delete it
-  (`delete_kubernetes_resources`). deckwatch keeps a ServiceAccount that a
-  workload still runs as.
+  (`delete_kubernetes_resources`). deckwatch doesn't delete a ServiceAccount
+  that a Deployment, CronJob or Job in the namespace still uses. Its check
+  doesn't cover StatefulSets, DaemonSets, ReplicaSets or bare Pods
+  ([alexconrey/deckwatch#329](https://github.com/alexconrey/deckwatch/issues/329)).
 - **The role is shared across the app.** All deployments of an application share the
   role and ServiceAccount, keyed by the [app name](resources.md#naming-defaults).
 
