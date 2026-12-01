@@ -371,7 +371,8 @@ pub(crate) fn revoke(
 }
 
 /// Ask deckwatch to delete the ServiceAccount of a role that was just
-/// deleted. deckwatch keeps it while a workload still runs as it.
+/// deleted. deckwatch keeps it while a Deployment, CronJob or Job in the
+/// namespace still uses it.
 #[cfg(target_arch = "wasm32")]
 fn delete_service_account(
     name: &str,
@@ -382,7 +383,7 @@ fn delete_service_account(
         .delete_kubernetes_resources
         .push(KubernetesObjectRef::service_account(name));
     notes.push(format!(
-        "Asked deckwatch to delete ServiceAccount {name}; it keeps it while a workload still uses it."
+        "Asked deckwatch to delete ServiceAccount {name}; deckwatch keeps it if a Deployment, CronJob or Job still uses it."
     ));
 }
 

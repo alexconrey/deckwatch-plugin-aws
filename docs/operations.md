@@ -166,7 +166,8 @@ Then the plugin cleans up IAM:
   `<namespace>-<app>-rds-bootstrap`.
 - When it deletes a role, it asks deckwatch to delete the role's ServiceAccount
   (`<app>-aws-sa`, or `<app>-db-bootstrap` for the bootstrap role). deckwatch
-  keeps a ServiceAccount that a workload still runs as.
+  doesn't delete a ServiceAccount that a Deployment, CronJob or Job in the
+  namespace still uses.
 - If a resource was kept because deletion failed or was refused (an RDS error, or a
   queue with messages), its policy is kept too.
 
