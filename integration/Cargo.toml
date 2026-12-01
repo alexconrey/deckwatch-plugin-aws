@@ -18,7 +18,7 @@ publish = false
 
 [dev-dependencies]
 # Same SDK release as the plugin's Cargo.toml.
-deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.0" }
+deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.2" }
 extism = "1.41"
 aws-config = { version = "1.13", features = ["behavior-version-latest"] }
 aws-sdk-backup = "1"

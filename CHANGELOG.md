@@ -49,10 +49,10 @@ history.
   cleanup, and RDS, S3, SQS, Secrets Manager and ECR go through it instead of
   calling IAM themselves. The policy documents are unchanged, so upgrading
   rewrites no existing policy.
-- `deckwatch-plugin-sdk` v0.10.0, the tagged release, replaces the pre-release
-  commit 0.8.0 was built with. No behaviour change: deckwatch receives the same
-  metadata and results, because the SDK's new fields are empty and left out of
-  the JSON. (#42)
+- `deckwatch-plugin-sdk` v0.10.2, a tagged release, replaces the pre-release
+  commit 0.8.0 was built with. The bump alone changed nothing deckwatch
+  receives; `wants_service_accounts` above is the first of its new fields the
+  plugin sends. (#42, #54)
 - `md-5` is now a wasm32 dependency plus a dev-dependency, which clears cargo's
   "unused dependency" warning on host builds. (#44)
 - **Reconciles skip AWS writes when nothing changed.** deckwatch can call

@@ -289,7 +289,11 @@ The endpoint is missing from the plugin's `allowed_hosts`. See
   asks for ServiceAccounts in `wants_service_accounts` (SDK 0.10.2) instead of
   emitting them. deckwatch 0.7.0 ignores that field, so on it provisioning creates
   no ServiceAccount, and pods can't assume the role until a Deployment create or
-  update (where `apply()` asks for it) makes deckwatch create it.
+  update (where `apply()` asks for it) makes deckwatch create it. deckwatch `main`
+  creates them since
+  [alexconrey/deckwatch#431](https://github.com/alexconrey/deckwatch/pull/431),
+  which isn't released yet; the plugin's `min_deckwatch_version` will name the first
+  release that has it.
 - **A finished bootstrap Job isn't deleted by the plugin.** Its name carries a hash
   of its spec, so `deprovision()` can't name it; it deletes itself a day after it
   finishes (`ttlSecondsAfterFinished`). Until then deckwatch keeps its
