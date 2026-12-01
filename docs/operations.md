@@ -286,7 +286,7 @@ The endpoint is missing from the plugin's `allowed_hosts`. See
 ## Known limitations
 
 - **Needs a deckwatch that creates ServiceAccounts from `provision()`.** The plugin
-  asks for ServiceAccounts in `wants_service_accounts` (SDK 0.11.0) instead of
+  asks for ServiceAccounts in `wants_service_accounts` (SDK 0.10.2) instead of
   emitting them. deckwatch 0.7.0 ignores that field, so on it provisioning creates
   no ServiceAccount, and pods can't assume the role until a Deployment create or
   update (where `apply()` asks for it) makes deckwatch create it.

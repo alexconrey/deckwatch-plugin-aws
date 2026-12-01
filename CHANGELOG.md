@@ -9,7 +9,7 @@ history.
 
 ### Upgrade notes
 - **Upgrade deckwatch first.** ServiceAccounts are now created by deckwatch
-  from the plugin's `wants_service_accounts` request (SDK 0.11.0), which
+  from the plugin's `wants_service_accounts` request (SDK 0.10.2), which
   deckwatch 0.7.0 ignores. On 0.7.0, provisioning would create no
   ServiceAccount, and pods couldn't assume their role until a Deployment
   update made deckwatch create it.
