@@ -13,7 +13,7 @@ The plugin creates AWS resources two ways:
 Provisioning stamps the annotations that `apply()` needs, so a provisioned resource
 stays reconciled automatically.
 
-- [Provisionable resources](#provisionable-resources): `rds`, `s3`, `sqs`, `secretsmanager`
+- [Provisionable resources](#provisionable-resources): `iam`, `rds`, `s3`, `sqs`, `secretsmanager`
 - [Annotation reference](#annotation-reference)
 - [Environment variables](#environment-variables)
 - [Naming defaults](#naming-defaults)
@@ -23,6 +23,25 @@ stays reconciled automatically.
 
 These are the resources deckwatch shows under **Add resource**. Form fields are
 listed with their defaults.
+
+### IAM role (`iam`)
+
+No fields. It provisions the application's [workload identity](identity.md) and
+nothing else. Use it when an application needs an IAM role but no AWS resource
+of its own, for example to read a bucket another team owns: you attach that
+access yourself (see [Granting access by hand](operations.md#granting-access-by-hand)).
+
+What gets created:
+- The workload role `<namespace>-<app>-rds`, trusting only the app's
+  ServiceAccount, with **no policies**. Other resources added to the app put
+  their policies on this same role.
+- The `<app>-aws-sa` ServiceAccount.
+- `IAM_ROLE_ARN` and `IAM_SA_NAME` env vars in every deployment of the app.
+- The annotations `aws.deckwatch.io/{enabled,app-name,role-name}`, so every
+  reconcile keeps the role and binds the pods to the ServiceAccount.
+
+If the role can't be created, provisioning fails (other resources only warn,
+because their resource exists either way).
 
 ### RDS database (`rds`)
 

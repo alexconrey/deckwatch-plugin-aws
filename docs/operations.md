@@ -153,6 +153,7 @@ snapshotted or kept:
 | S3 | **Keeps the bucket and its objects**, because S3 has no snapshots. The removal message includes the commands to delete it once you're sure. |
 | SQS | Deletes the queue **only if it's empty** (no visible, in-flight or delayed messages). A queue with messages is kept, along with the app's access, so it can be drained. |
 | Secrets Manager | Schedules deletion with a 30-day recovery window. Restore it from the console or CLI within that window if needed. |
+| IAM role (`iam`) | Has no AWS resource of its own. Its removal only does the IAM cleanup below, so the role goes only if nothing is left on it. |
 
 Then the plugin cleans up IAM:
 
@@ -163,6 +164,9 @@ Then the plugin cleans up IAM:
   one of several resources keeps the shared role.
 - Removing RDS also deletes the DB bootstrap Job's role,
   `<namespace>-<app>-rds-bootstrap`.
+- When it deletes a role, it asks deckwatch to delete the role's ServiceAccount
+  (`<app>-aws-sa`, or `<app>-db-bootstrap` for the bootstrap role). deckwatch
+  keeps a ServiceAccount that a workload still runs as.
 - If a resource was kept because deletion failed or was refused (an RDS error, or a
   queue with messages), its policy is kept too.
 
@@ -172,8 +176,11 @@ change.
 ## Granting access by hand
 
 Sometimes an application needs access before the plugin can grant it, for example
-while new plugin permissions are still being rolled out. Add your own inline policy
-to the application's workload role, `<namespace>-<app>-rds`:
+while new plugin permissions are still being rolled out, or to a resource another
+team owns. If the application has no resource yet, provision the
+[`iam` resource](resources.md#iam-role-iam) first: it creates the role and
+ServiceAccount with no permissions. Then add your own inline policy to the
+application's workload role, `<namespace>-<app>-rds`:
 
 - **Use your own policy name**, such as `manual-<purpose>`. Never use one of the
   plugin's `deckwatch-*` names: the plugin replaces those on every reconcile.
@@ -278,15 +285,15 @@ The endpoint is missing from the plugin's `allowed_hosts`. See
 
 ## Known limitations
 
-- **The ServiceAccount isn't deleted when the role is.** deckwatch doesn't yet let
-  plugins delete Kubernetes objects; `deprovision()` can only return errors and a
-  message. When the last resource's removal deletes the role, the message tells you
-  to delete `<app>-aws-sa` with `kubectl`. The DB bootstrap Job and its
-  ServiceAccount stay as well. SDK v0.10.0, which the plugin uses, adds
-  `delete_kubernetes_resources` for this. The plugin will use it once deckwatch
-  supports it
-  ([alexconrey/deckwatch#235](https://github.com/alexconrey/deckwatch/pull/235),
-  in review).
+- **Needs a deckwatch that creates ServiceAccounts from `provision()`.** The plugin
+  asks for ServiceAccounts in `wants_service_accounts` (SDK 0.11.0) instead of
+  emitting them. deckwatch 0.7.0 ignores that field, so on it provisioning creates
+  no ServiceAccount, and pods can't assume the role until a Deployment create or
+  update (where `apply()` asks for it) makes deckwatch create it.
+- **A finished bootstrap Job isn't deleted by the plugin.** Its name carries a hash
+  of its spec, so `deprovision()` can't name it; it deletes itself a day after it
+  finishes (`ttlSecondsAfterFinished`). Until then deckwatch keeps its
+  ServiceAccount.
 - **Removing an application's last resource leaves its annotations on the
   deployments.** deckwatch only re-applies resource annotations to applications
   that still have resources, so `apply()` keeps seeing the old
@@ -299,6 +306,11 @@ The endpoint is missing from the plugin's `allowed_hosts`. See
   already accepts the JSON form that field will store.
 - **The workload role keeps the `-rds` suffix** even when it carries other
   resources' policies. Renaming it would orphan existing roles.
+- **Removing another resource can delete the `iam` resource's role.** If the
+  role is otherwise empty (no hand-added policy), removing, say, the app's queue
+  deletes it, because `deprovision()` can't see that an `iam` resource still
+  exists. The next reconcile re-creates it under the same name and ARN, so the
+  ServiceAccount keeps working; until then the pods can't get credentials.
 - **Annotation-only roles aren't cleaned up.** Roles created purely from
   annotations (`<namespace>-<app>-role`) have no provisioned resource to remove.
 - **The IAM database user bootstrap is PostgreSQL-only.**

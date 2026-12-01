@@ -11,7 +11,7 @@
 //! `ensure_secret` calls `DescribeSecret` before `CreateSecret`. The secret
 //! stores no value on creation — it is an empty container that the application
 //! (or an operator) populates. Applications read the value via the IAM policy
-//! granted by `iam::attach_secretsmanager_policy`.
+//! granted through `identity::grant` (`deckwatch-secretsmanager-access`).
 
 use extism_pdk::*;
 

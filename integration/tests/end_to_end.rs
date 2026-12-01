@@ -174,6 +174,38 @@ async fn role_policies(iam: &aws_sdk_iam::Client, role: &str) -> Option<Vec<Stri
     }
 }
 
+/// The provision result asks deckwatch for exactly this ServiceAccount, bound
+/// to `role_arn`, and emits no ServiceAccount manifest of its own.
+fn assert_service_account_requested(result: &ResourceProvisionResult, name: &str, role_arn: &str) {
+    let wanted: Vec<_> = result
+        .wants_service_accounts
+        .iter()
+        .map(|sa| (sa.name.as_str(), sa.irsa_role_arn.as_str()))
+        .collect();
+    assert_eq!(wanted, vec![(name, role_arn)]);
+    assert!(
+        !result
+            .kubernetes_resources
+            .iter()
+            .any(|r| r["kind"] == "ServiceAccount"),
+        "ServiceAccounts are created by deckwatch, never from a plugin manifest"
+    );
+}
+
+/// Deprovisioning deleted the role, so it asks deckwatch to delete the role's
+/// ServiceAccount, and says so.
+fn assert_service_account_deleted(removed: &ResourceDeprovisionResult, name: &str) {
+    assert!(
+        removed
+            .delete_kubernetes_resources
+            .iter()
+            .any(|o| o.kind == "ServiceAccount" && o.name == name),
+        "deckwatch is asked to delete {name}: {:?}",
+        removed.delete_kubernetes_resources
+    );
+    assert!(removed.message.contains(name), "{}", removed.message);
+}
+
 fn s3_request(app: &str, namespace: &str, bucket: &str, region: &str) -> ResourceProvisionRequest {
     ResourceProvisionRequest {
         application_name: app.into(),
@@ -380,18 +412,9 @@ async fn govcloud_s3_provision_grants_existing_app_role() {
         "trust policy must name the app SA: {trust}"
     );
 
-    // ServiceAccount bound to that role is emitted for deckwatch to apply.
-    let sa = result
-        .kubernetes_resources
-        .iter()
-        .find(|r| r["kind"] == "ServiceAccount")
-        .expect("ServiceAccount in kubernetes_resources");
-    assert_eq!(sa["metadata"]["name"], format!("{app}-aws-sa"));
-    assert_eq!(sa["metadata"]["namespace"], ns);
-    assert_eq!(
-        sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"],
-        role.arn()
-    );
+    // The ServiceAccount bound to that role is requested from deckwatch,
+    // which manages ServiceAccounts; the plugin never emits one itself.
+    assert_service_account_requested(&result, &format!("{app}-aws-sa"), role.arn());
 
     // State and annotations deckwatch persists.
     assert_eq!(
@@ -659,13 +682,8 @@ async fn govcloud_sqs_provision_grants_queue_access() {
         result.state.get("SQS_SA_NAME"),
         Some(&format!("{app}-aws-sa"))
     );
-    assert!(
-        result
-            .kubernetes_resources
-            .iter()
-            .any(|r| r["kind"] == "ServiceAccount"
-                && r["metadata"]["name"] == format!("{app}-aws-sa"))
-    );
+    let role = get_role(&iam_client(region).await, &format!("{ns}-{app}-rds")).await;
+    assert_service_account_requested(&result, &format!("{app}-aws-sa"), role.arn());
     let ann = &result.deployment_annotations;
     assert_eq!(
         ann.get("sqs.deckwatch.io/enabled").map(String::as_str),
@@ -806,11 +824,146 @@ async fn deprovision_keeps_shared_role_until_last_resource() {
         None,
         "role deleted with the last resource"
     );
+    assert_service_account_deleted(&removed, &format!("{app}-aws-sa"));
+}
+
+/// The `iam` resource on its own: a role that trusts only the app's
+/// ServiceAccount, with no permissions, and the annotations that keep
+/// reconciles binding pods to it.
+#[tokio::test]
+async fn iam_resource_provisions_a_role_with_no_permissions() {
+    let region = "us-gov-west-1";
+    let (ns, app) = ("gallery-it", unique("gallery"));
+    let role_name = format!("{ns}-{app}-rds");
+    let sa_name = format!("{app}-aws-sa");
+    let iam = iam_client(region).await;
+    let mut plugin = load_plugin(region, &[]);
+
+    let provisioned = call_provision(&mut plugin, &resource_request(app, ns, "iam", &[]));
     assert!(
-        removed.message.contains("ServiceAccount"),
-        "operator is told the ServiceAccount must be removed: {}",
+        provisioned.errors.is_empty() && provisioned.warnings.is_empty(),
+        "errors: {:?} warnings: {:?}",
+        provisioned.errors,
+        provisioned.warnings
+    );
+
+    let role = get_role(&iam, &role_name).await;
+    assert_eq!(role.path(), "/deckwatch-plugin/");
+    let trust = percent_decode(role.assume_role_policy_document().unwrap_or_default());
+    assert!(
+        trust.contains(&format!("system:serviceaccount:{ns}:{sa_name}")),
+        "role must trust only the app ServiceAccount: {trust}"
+    );
+    let tags = tag_map(role.tags().iter().map(|t| (t.key(), t.value())));
+    assert_eq!(
+        tags.get("deckwatch.io/application").map(String::as_str),
+        Some(app)
+    );
+    assert_eq!(
+        role_policies(&iam, &role_name).await,
+        Some(vec![]),
+        "the iam resource grants nothing by itself"
+    );
+
+    assert_eq!(
+        provisioned.state.get("IAM_ROLE_ARN").map(String::as_str),
+        Some(role.arn())
+    );
+    assert_eq!(provisioned.state.get("IAM_SA_NAME"), Some(&sa_name));
+    assert_service_account_requested(&provisioned, &sa_name, role.arn());
+    assert_eq!(
+        provisioned
+            .deployment_annotations
+            .get("aws.deckwatch.io/enabled")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // Reconcile with the stamped annotations: same role, pods bound to the SA,
+    // and still no permissions.
+    let ctx = PluginContext {
+        namespace: ns.into(),
+        deployment_name: "web".into(),
+        annotations: provisioned.deployment_annotations.clone(),
+        labels: HashMap::from([("app".into(), "web".into())]),
+        ..Default::default()
+    };
+    let applied = call_apply(&mut plugin, &ctx);
+    let wants = applied
+        .wants_service_account
+        .expect("apply must request the app ServiceAccount");
+    assert_eq!(wants.name, sa_name);
+    assert_eq!(wants.irsa_role_arn, role.arn());
+    assert_eq!(role_policies(&iam, &role_name).await, Some(vec![]));
+}
+
+/// Removing the `iam` resource deletes only an empty role. Policies from other
+/// resources, and ones an operator added by hand, keep it.
+#[tokio::test]
+async fn removing_the_iam_resource_keeps_a_role_that_still_has_policies() {
+    let region = "us-gov-west-1";
+    let (ns, app) = ("gallery-it", unique("gallery-shared"));
+    let queue = unique("gallery-jobs");
+    let role_name = format!("{ns}-{app}-rds");
+    let iam = iam_client(region).await;
+    let mut plugin = load_plugin(region, &[]);
+
+    let iam_req = resource_request(app, ns, "iam", &[]);
+    let iam_res = call_provision(&mut plugin, &iam_req);
+    let sqs_req = resource_request(app, ns, "sqs", &[("queue_name", queue)]);
+    let sqs_res = call_provision(&mut plugin, &sqs_req);
+    assert!(iam_res.errors.is_empty() && sqs_res.errors.is_empty());
+    assert_eq!(
+        iam_res.state.get("IAM_ROLE_ARN"),
+        sqs_res.state.get("SQS_ROLE_ARN"),
+        "every resource of an app shares one role"
+    );
+    iam.put_role_policy()
+        .role_name(&role_name)
+        .policy_name("manual-read-reports")
+        .policy_document(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws-us-gov:s3:::reports/*"}]}"#,
+        )
+        .send()
+        .await
+        .expect("operator adds a policy by hand");
+
+    let removed = call_deprovision(&mut plugin, &deprovision_request(&iam_req, &iam_res));
+    assert!(
+        removed.errors.is_empty(),
+        "deprovision errors: {:?}",
+        removed.errors
+    );
+    let mut left = role_policies(&iam, &role_name).await.expect("role kept");
+    left.sort();
+    assert_eq!(left, vec!["deckwatch-sqs-access", "manual-read-reports"]);
+    assert!(
+        removed.message.contains("Kept IAM role"),
+        "{}",
         removed.message
     );
+
+    // With nothing left on it, removing the iam resource deletes the role.
+    for policy in ["deckwatch-sqs-access", "manual-read-reports"] {
+        iam.delete_role_policy()
+            .role_name(&role_name)
+            .policy_name(policy)
+            .send()
+            .await
+            .expect("delete policy");
+    }
+    let removed = call_deprovision(&mut plugin, &deprovision_request(&iam_req, &iam_res));
+    assert!(
+        removed.errors.is_empty(),
+        "deprovision errors: {:?}",
+        removed.errors
+    );
+    assert_eq!(
+        role_policies(&iam, &role_name).await,
+        None,
+        "empty role deleted"
+    );
+    assert_service_account_deleted(&removed, &format!("{app}-aws-sa"));
 }
 
 /// SQS messages can't be snapshotted, so a queue that still holds messages is

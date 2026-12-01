@@ -1,5 +1,8 @@
 //! IAM role management via the AWS IAM Query API.
 //!
+//! Raw API calls only. Which role an application gets and which policies go on
+//! it is decided in [`crate::identity`].
+//!
 //! IAM endpoint and Sig V4 signing region are partition-aware:
 //! - Commercial:  `iam.amazonaws.com`,        signing region `us-east-1`
 //! - GovCloud:    `iam.us-gov.amazonaws.com`, signing region `us-gov-west-1`
@@ -174,79 +177,6 @@ pub fn ensure_role(
         .ok_or_else(|| "CreateRole: could not parse ARN from response".to_string())
 }
 
-/// Attach an inline policy granting `rds-db:connect` for the instance.
-///
-/// Using an inline (embedded) policy avoids the 10-managed-policy limit per role
-/// and keeps the policy lifecycle tied to the role.
-/// `rds_resource_id` is the `DbiResourceId` (e.g. `db-CO2YWIF6C7KV5K3DJQ4IEBP7II`),
-/// not the instance identifier. `db_user` is the PostgreSQL username that has
-/// `rds_iam` granted. The partition is derived from the region.
-pub fn attach_rds_policy(
-    role_name: &str,
-    rds_resource_id: &str,
-    db_user: &str,
-    region: &str,
-    creds: &AwsCredentials,
-) -> Result<(), String> {
-    let partition = crate::aws_partition(region);
-    let account = config::get("AWS_ROLE_ARN")
-        .ok()
-        .flatten()
-        .and_then(|arn| arn.split(':').nth(4).map(|s| s.to_string()))
-        .unwrap_or_else(|| "*".to_string());
-    let policy = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"rds-db:connect","Resource":"arn:{partition}:rds-db:{region}:{account}:dbuser:{rds_resource_id}/{db_user}"}}]}}"#
-    );
-    put_role_policy(role_name, crate::POLICY_RDS, &policy, creds)
-}
-
-/// Attach an inline policy granting standard S3 object operations on the bucket.
-///
-/// `region` is the bucket's region; it selects the ARN partition so GovCloud
-/// buckets get `arn:aws-us-gov:s3:::` resources rather than `arn:aws:s3:::`.
-pub fn attach_s3_policy(
-    role_name: &str,
-    bucket_name: &str,
-    region: &str,
-    creds: &AwsCredentials,
-) -> Result<(), String> {
-    let policy = crate::s3_access_policy_document(bucket_name, region);
-    put_role_policy(role_name, crate::POLICY_S3, &policy, creds)
-}
-
-/// Attach an inline policy granting ECR image pull operations.
-pub fn attach_ecr_policy(role_name: &str, creds: &AwsCredentials) -> Result<(), String> {
-    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecr:GetAuthorizationToken"],"Resource":"*"},{"Effect":"Allow","Action":["ecr:BatchCheckLayerAvailability","ecr:GetDownloadUrlForLayer","ecr:BatchGetImage"],"Resource":"*"}]}"#;
-    put_role_policy(role_name, crate::POLICY_ECR, policy, creds)
-}
-
-/// Attach an inline policy granting standard SQS producer/consumer operations.
-pub fn attach_sqs_policy(
-    role_name: &str,
-    queue_arn: &str,
-    creds: &AwsCredentials,
-) -> Result<(), String> {
-    let policy = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["sqs:SendMessage","sqs:ReceiveMessage","sqs:DeleteMessage","sqs:GetQueueUrl","sqs:GetQueueAttributes","sqs:ChangeMessageVisibility"],"Resource":"{queue_arn}"}}]}}"#
-    );
-    put_role_policy(role_name, crate::POLICY_SQS, &policy, creds)
-}
-
-/// Attach the workload's Secrets Manager policy: read on `read_arns` and
-/// `write_arns`, plus `PutSecretValue` on `write_arns` (secrets the plugin
-/// created for the app). See [`crate::secrets_policy_document`].
-pub fn attach_secretsmanager_policy(
-    role_name: &str,
-    read_arns: &[String],
-    write_arns: &[String],
-    creds: &AwsCredentials,
-) -> Result<(), String> {
-    let Some(policy) = crate::secrets_policy_document(read_arns, write_arns) else {
-        return Ok(());
-    };
-    put_role_policy(role_name, crate::POLICY_SECRETS, &policy, creds)
-}
-
 // ── Cleanup (deprovision) ─────────────────────────────────────────────────────
 
 /// Delete one inline policy from a role. Returns `false` if the role or policy
@@ -368,7 +298,7 @@ static GET_ROLE_POLICY_DENIED: core::sync::atomic::AtomicBool =
 /// a `GetRolePolicy` read instead of a `PutRolePolicy` write. If the read
 /// fails, including when `iam:GetRolePolicy` isn't granted, the policy is
 /// written as before.
-fn put_role_policy(
+pub fn put_role_policy(
     role_name: &str,
     policy_name: &str,
     document: &str,

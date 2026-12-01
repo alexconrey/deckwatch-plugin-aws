@@ -13,12 +13,14 @@ described in [Documentation](#documentation) below.
 | Export | When deckwatch calls it | Notes |
 |---|---|---|
 | `metadata()` | once, when the plugin loads | Config schema, resources, capabilities, version (`CARGO_PKG_VERSION`) |
-| `provision()` | resource added or refreshed | Returns `state` (env vars for every deployment), `deployment_annotations`, `kubernetes_resources` |
+| `provision()` | resource added or refreshed | Returns `state` (env vars for every deployment), `deployment_annotations`, `wants_service_accounts`, `kubernetes_resources` |
 | `apply()` | every deployment create and update | Reads `*.deckwatch.io/*` annotations; reconciles resources and IAM; returns env vars and `wants_service_account` |
 | `deprovision()` | resource removed | RDS: final snapshot (always), automated backups kept; S3 kept; SQS deleted only if empty; secret scheduled for deletion (30-day window). Then the resource's inline policy is removed and the role deleted once nothing is left on it |
 
 `src/lib.rs` holds the exports, config parsing (`AwsConfig::from_context`) and pure
-helpers. The API clients are `iam.rs`, `rds.rs`, `s3.rs`, `sqs.rs`,
+helpers. `src/identity.rs` is the IAM provisioner every resource goes through: role
+and ServiceAccount names, inline policy names and documents, granting, and role
+cleanup. The API clients are `iam.rs`, `rds.rs`, `s3.rs`, `sqs.rs`,
 `secretsmanager.rs`, `backup.rs` and `sts.rs`. Signing is in `aws_sign.rs`.
 `integration/` holds the moto end-to-end harness.
 
@@ -27,20 +29,25 @@ helpers. The API clients are `iam.rs`, `rds.rs`, `s3.rs`, `sqs.rs`,
 1. **Never hardcode `arn:aws:`.** Build every ARN with `aws_partition(region)`. A
    policy with the wrong partition is accepted by IAM but matches nothing. The S3,
    SQS and Backup ARNs all had this bug in GovCloud.
-2. **Put testable logic in `lib.rs` as pure functions.** The API modules are
-   `#[cfg(target_arch = "wasm32")]`, so **tests inside them never run** on the host
-   (the old SQS tests never ran). Gate helpers with
+2. **Put testable logic in pure functions in `lib.rs` or `identity.rs`.** The API
+   modules are `#[cfg(target_arch = "wasm32")]`, so **tests inside them never run**
+   on the host (the old SQS tests never ran). `identity.rs` is compiled for host
+   tests too, so its tests do run. Gate helpers with
    `#[cfg(any(target_arch = "wasm32", test))]` and call them as `crate::…`.
 3. **`provision()` must stamp the annotations `apply()` needs**
-   (`rds_apply_annotations`, `s3_apply_annotations`, `sqs_apply_annotations`,
-   `secretsmanager_apply_annotations`), or reconciliation never picks
+   (`iam_apply_annotations`, `rds_apply_annotations`, `s3_apply_annotations`,
+   `sqs_apply_annotations`, `secretsmanager_apply_annotations`), or reconciliation never picks
    the resource up. Stamp names *without* `BUCKET_PREFIX`; `apply()` adds it.
-4. **Grant IAM when you create a resource.** Creating a bucket or queue without
-   attaching the matching inline policy to the app role leaves the workload with
-   `AccessDenied`. Use `bind_workload_identity()` in `provision()`: it ensures the
-   role `rds_role_name(ns, app)` (`<ns>-<app>-rds`, a historical name; don't rename
-   it), attaches the policy and emits the ServiceAccount. Policy names are the
-   `POLICY_*` constants, one per resource type.
+4. **Grant IAM when you create a resource, through `identity`.** Creating a bucket
+   or queue without attaching the matching inline policy to the app role leaves the
+   workload with `AccessDenied`. In `provision()` use `identity::bind()`: it ensures
+   the role `identity::role_name(ns, app)` (`<ns>-<app>-rds`, a historical name;
+   don't rename it), puts the policy and asks deckwatch for the ServiceAccount. In `apply()` use
+   `identity::grant()`. Build the document with an `identity::*_policy` function and
+   name it with an `identity::POLICY_*` constant, one per resource type. Resource
+   code never calls `iam::` directly. A policy document's statements and action
+   order must stay the same across releases (the golden tests in `identity.rs`), or
+   every live role's policy is rewritten on upgrade.
 5. **"Not found" is often an HTTP 4xx.** Map it to `Ok(None)` before propagating
    errors (IAM `NoSuchEntity`, SQS `NonExistentQueue`). Include the AWS error `Code`
    in error strings so these checks have something to match. **Under path-scoped
@@ -48,24 +55,29 @@ helpers. The API clients are `iam.rs`, `rds.rs`, `s3.rs`, `sqs.rs`,
    `NoSuchEntity`** (IAM authorizes it against `role/<name>` without the path), so
    look before you delete: deprovisioning lists a role's policies and only deletes
    what's there.
-6. **Only request the ServiceAccount after the role exists.** `apply_inner` is the
+6. **ServiceAccounts belong to deckwatch.** Never put a ServiceAccount manifest in
+   `kubernetes_resources`. Ask for one with `wants_service_accounts` (`provision()`)
+   or `wants_service_account` (`apply()`), and for its deletion with
+   `delete_kubernetes_resources` once its role is gone. Each pod runs as one
+   ServiceAccount; RDS's second one is the bootstrap Job's, a different pod.
+7. **Only request the ServiceAccount after the role exists.** `apply_inner` is the
    no-AWS fallback and must not set `wants_service_account`.
-7. **No clock, no filesystem.** Time comes from the `CURRENT_TIMESTAMP` config value,
+8. **No clock, no filesystem.** Time comes from the `CURRENT_TIMESTAMP` config value,
    which deckwatch injects. Credentials come from config (IRSA token via
    `inherit_env_file_keys`).
-8. **Every outgoing URL goes through `service_endpoint()`**, so `AWS_ENDPOINT_URL` can
+9. **Every outgoing URL goes through `service_endpoint()`**, so `AWS_ENDPOINT_URL` can
    redirect it in tests. A malformed override must fail, never fall back to AWS.
-9. **Deprovisioning never destroys data without a recovery path.** RDS always takes a
+10. **Deprovisioning never destroys data without a recovery path.** RDS always takes a
    final snapshot (there's no skip option) and keeps its automated backups, S3
    buckets are kept, SQS queues with messages are kept, and secrets keep their
    recovery window. RDS automated-backup retention defaults to 14 days and is only
    ever raised on reconcile, never lowered or disabled. Revoke IAM only for
    resources that were actually removed, and delete the role only when
    `role_is_disposable()` says nothing is left on it.
-10. **Parse and build JSON with `serde_json`** (`json_str_field`, `json!`), never
+11. **Parse and build JSON with `serde_json`** (`json_str_field`, `json!`), never
     with `"key":"` substring matching or `format!`. AWS doesn't promise compact
     JSON, some fields are numbers, and values must be escaped.
-11. **Every create path passes `tags`, and every SQS queue, secret and S3 bucket
+12. **Every create path passes `tags`, and every SQS queue, secret and S3 bucket
     name goes through `prefixed_name` / `s3_bucket_names` and then
     `resolve_resource_name`.** Tags come from `configured_resource_tags(app, ns)`,
     and the name prefix from `RESOURCE_NAME_PREFIX`. Both keep the operator's IAM
@@ -73,21 +85,21 @@ helpers. The API clients are `iam.rs`, `rds.rs`, `s3.rs`, `sqs.rs`,
     both. `resolve_resource_name` is what keeps existing resources on their
     names when the prefix is set later: never rename a resource that holds data.
     Paths that know the recorded name (deprovision state) use it as is.
-12. **Match the AWS SDKs' wire format exactly**: method, path, body members and
+13. **Match the AWS SDKs' wire format exactly**: method, path, body members and
     Content-Type. Check `aws <service> <op> --debug` against moto when adding an
     API; that's how the Backup client's POST/`BackupPlanData`/JSON-RPC
     content-type bug was found.
-13. **Grant write access only to secrets the plugin created.** `PutSecretValue`
+14. **Grant write access only to secrets the plugin created.** `PutSecretValue`
     goes on `secretsmanager.deckwatch.io/owned-secret-arns` (stamped by
     provisioning), filtered by `writable_secret_arns()` to names under
     `RESOURCE_NAME_PREFIX`. Secrets referenced with `secret-arns` stay read-only.
-14. **moto doesn't check IAM, so nothing tests the plugin's own policy.** When you
+15. **moto doesn't check IAM, so nothing tests the plugin's own policy.** When you
     add an AWS call, or add tags to a create call (AWS checks tag-on-create
     against the tagging action: `CreateRole` with tags needs `iam:TagRole`),
     update `docs/configuration.md#plugin-iam-permissions` and the CHANGELOG
     *Upgrade notes* in the same PR. Tagging was merged with a documented policy
     that lacked `iam:TagRole`, which blocks role creation, and no test caught it.
-15. **Reconciles read before they write.** deckwatch can call `apply()` every
+16. **Reconciles read before they write.** deckwatch can call `apply()` every
     few seconds, so re-asserting an unchanged resource must cost reads, not
     writes. Compare first (`tags_satisfied`, `iam_policy_matches`, the S3
     `Get*` checks) and write only what differs. If the read fails (e.g. an

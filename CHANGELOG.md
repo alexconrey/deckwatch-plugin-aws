@@ -8,6 +8,11 @@ history.
 ## [Unreleased]
 
 ### Upgrade notes
+- **Upgrade deckwatch first.** ServiceAccounts are now created by deckwatch
+  from the plugin's `wants_service_accounts` request (SDK 0.11.0), which
+  deckwatch 0.7.0 ignores. On 0.7.0, provisioning would create no
+  ServiceAccount, and pods couldn't assume their role until a Deployment
+  update made deckwatch create it.
 - **Optional:** grant `iam:GetRolePolicy`, `s3:GetBucketVersioning`,
   `s3:GetBucketPublicAccessBlock`, `s3:GetLifecycleConfiguration` and
   `sqs:ListQueueTags`, so reconciles can skip writes when nothing changed.
@@ -21,7 +26,29 @@ history.
   `s3:GetBucketTagging`). Grant those explicitly before scoping the plugin's
   permissions to `<prefix>*`.
 
+### Added
+- **`iam` resource: an IAM role and ServiceAccount with no permissions.**
+  Provisioning it creates the application's workload role,
+  `<namespace>-<app>-rds`, and `<app>-aws-sa`, with no inline policy, so an
+  application that has no AWS resource of its own can still get an IRSA
+  identity. Attach access by hand (`manual-<purpose>`). Other resources added
+  later share the same role. Removing it deletes the role only when nothing is
+  left on it. It uses only IAM calls the plugin already makes, so no new plugin
+  permissions are needed.
+
 ### Changed
+- **deckwatch creates and deletes the plugin's ServiceAccounts.** The plugin
+  no longer emits ServiceAccount manifests. `provision()` asks deckwatch for
+  the app's `<app>-aws-sa` and the RDS bootstrap Job's `<app>-db-bootstrap`
+  in `wants_service_accounts`, and when removing a resource deletes a role,
+  the plugin asks deckwatch to delete that role's ServiceAccount
+  (`delete_kubernetes_resources`) instead of telling you to use `kubectl`.
+  deckwatch keeps a ServiceAccount that a workload still runs as.
+- **One module owns the workload identity.** `src/identity.rs` now holds role
+  and ServiceAccount naming, every inline policy document, granting, and role
+  cleanup, and RDS, S3, SQS, Secrets Manager and ECR go through it instead of
+  calling IAM themselves. The policy documents are unchanged, so upgrading
+  rewrites no existing policy.
 - `deckwatch-plugin-sdk` v0.10.0, the tagged release, replaces the pre-release
   commit 0.8.0 was built with. No behaviour change: deckwatch receives the same
   metadata and results, because the SDK's new fields are empty and left out of

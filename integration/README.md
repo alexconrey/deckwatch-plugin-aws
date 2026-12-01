@@ -23,6 +23,13 @@ GovCloud regions:
   and cleans up IAM.
 - **Shared role:** removing one of several resources keeps the role until the last
   one goes.
+- **IAM role:** the `iam` resource creates a role with no policies that trusts
+  only the app's ServiceAccount, and `apply()` binds pods to it. Removing it
+  keeps a role that still has other resources' or hand-added policies, and
+  deletes an empty one.
+- **ServiceAccounts:** provisioning asks deckwatch for the app's ServiceAccount
+  (`wants_service_accounts`) and never emits a ServiceAccount manifest, and
+  deleting a role asks deckwatch to delete its ServiceAccount.
 - **RDS:** new instances get 14-day backup retention, existing instances are
   raised on reconcile, and removal always takes a final snapshot.
 - **Naming and tags:**

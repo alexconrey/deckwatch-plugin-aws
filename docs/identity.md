@@ -6,24 +6,36 @@ that resource. The plugin never attaches managed policies and never modifies rol
 outside `ROLE_PATH`. To audit an application's AWS access, list one role's inline
 policies.
 
+All of this lives in one place in the code, `src/identity.rs`: role and
+ServiceAccount names, the trust policy, every inline policy document, and when
+the role may be deleted. RDS, S3, SQS, Secrets Manager and ECR hand their policy
+to it rather than calling IAM themselves. The [`iam` resource](resources.md#iam-role-iam)
+provisions the identity on its own, with no policy.
+
 - [Workload role and ServiceAccount](#workload-role-and-serviceaccount)
 - [Trust policy](#trust-policy)
 - [Inline policies](#inline-policies)
 - [GovCloud and partitions](#govcloud-and-partitions)
 - [RDS IAM authentication](#rds-iam-authentication)
 - [AWS Backup snapshots](#aws-backup-snapshots)
+- [Planned: access to other applications' resources](#planned-access-to-other-applications-resources)
 
 ## Workload role and ServiceAccount
 
 | | Name | Created by |
 |---|---|---|
-| IAM role | `<namespace>-<app>-rds` when provisioned (see [naming](resources.md#naming-defaults)), under `ROLE_PATH` (default `/deckwatch-plugin/`), tagged like every [managed resource](configuration.md#resource-tags) | `provision()` for RDS (IAM auth), S3, SQS and Secrets Manager; `apply()` on reconcile |
-| ServiceAccount | `<app>-aws-sa`, annotated `eks.amazonaws.com/role-arn: <role ARN>` | `provision()` returns it as a Kubernetes resource; `apply()` asks deckwatch for it with `wants_service_account` |
+| IAM role | `<namespace>-<app>-rds` when provisioned (see [naming](resources.md#naming-defaults)), under `ROLE_PATH` (default `/deckwatch-plugin/`), tagged like every [managed resource](configuration.md#resource-tags) | `provision()` for the `iam` resource, RDS (IAM auth), S3, SQS and Secrets Manager; `apply()` on reconcile |
+| ServiceAccount | `<app>-aws-sa`, annotated `eks.amazonaws.com/role-arn: <role ARN>` | **deckwatch**, on the plugin's request: `provision()` lists it in `wants_service_accounts`, and `apply()` asks for it with `wants_service_account`, which also binds the pods to it |
 
 - **The ServiceAccount is only requested once the role exists.** If role creation
   fails, `apply()` still injects env vars but leaves the pod's ServiceAccount alone.
   This avoids binding pods to a ServiceAccount whose role doesn't exist, which would
   break every AWS call.
+- **deckwatch manages ServiceAccounts, not the plugin.** The plugin never emits a
+  ServiceAccount manifest. It asks deckwatch to create one (or set the IRSA
+  annotation on an existing one), and, once it has deleted the role, to delete it
+  (`delete_kubernetes_resources`). deckwatch keeps a ServiceAccount that a
+  workload still runs as.
 - **The role is shared across the app.** All deployments of an application share the
   role and ServiceAccount, keyed by the [app name](resources.md#naming-defaults).
 
@@ -113,8 +125,10 @@ sequenceDiagram
 ```
 
 - **Why a Job:** RDS only creates the master user, and WASM can't open a database
-  connection. So once the instance is available, `provision()` emits a ServiceAccount
-  and a one-shot Job, both named `<app>-db-bootstrap`.
+  connection. So once the instance is available, `provision()` emits a one-shot Job
+  and asks deckwatch for the ServiceAccount it runs as, both named
+  `<app>-db-bootstrap`. That's a second pod with its own identity, not a second
+  ServiceAccount on the app's pods.
 - **Least privilege:** the Job's own role, `<namespace>-<app>-rds-bootstrap`, can
   only read this instance's master secret. The workload role never can.
 - **The password never leaves the Job:** an init container (`DB_BOOTSTRAP_AWSCLI_IMAGE`)
@@ -143,3 +157,24 @@ The backup role must trust `backup.amazonaws.com`. Attaching the AWS managed pol
 credentials need `iam:PassRole` on that role (see
 [Plugin IAM permissions](configuration.md#plugin-iam-permissions)). Snapshot
 scheduling creates no Kubernetes resources; it lives entirely in AWS Backup.
+
+## Planned: access to other applications' resources
+
+Not implemented yet. Today every grant is either a policy the plugin adds for a
+resource the application itself provisioned, or one an operator adds by hand
+(`manual-<purpose>`).
+
+The goal is for an application to **select a resource another application
+provisioned**, such as application A's S3 bucket. Once application B saves that
+selection, B's role gets the matching access to A's resource, using the same
+policy builders A's own role uses.
+
+**The owner has to allow it.** Creating an application must never be enough to
+grant itself access to everything else. Application A would publish what it
+shares, and with whom (which applications or namespaces, and at what level, e.g.
+read-only), and the plugin would grant B only what A allows. Revoking A's
+consent, or removing A's resource, would remove B's access on the next
+reconcile.
+
+That work builds on the `iam` resource and `src/identity.rs`: a grant is just
+another named inline policy on the consuming application's role.
