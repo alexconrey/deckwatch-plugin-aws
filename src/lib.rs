@@ -1,4 +1,4 @@
-//! Deckwatch plugin — provisions AWS resources (IAM, RDS, S3) with a unified
+//! Deckwatch plugin — provisions AWS resources (IAM, RDS, S3, SQS, Secrets Manager) with a unified
 //! per-workload IAM role.
 //!
 //! ## WASM entry points
@@ -17,6 +17,8 @@ mod aws_sign;
 mod backup;
 #[cfg(target_arch = "wasm32")]
 mod iam;
+#[cfg(any(target_arch = "wasm32", test))]
+mod identity;
 #[cfg(target_arch = "wasm32")]
 mod rds;
 #[cfg(target_arch = "wasm32")]
@@ -44,6 +46,9 @@ use extism_pdk::*;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use serde_json::json;
+
+#[cfg(any(target_arch = "wasm32", test))]
+use identity::service_account_name;
 
 // ── Annotation helpers ────────────────────────────────────────────────────────
 
@@ -778,22 +783,6 @@ fn default_secret_name(namespace: &str, deployment: &str) -> String {
     format!("{namespace}/{deployment}")
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
-fn workload_sa_name(deployment: &str) -> String {
-    format!("{deployment}-aws-sa")
-}
-
-/// IAM role name `provision()` creates for an application's IRSA binding.
-/// Stamped as `aws.deckwatch.io/role-name` so `apply()` reuses the same role.
-///
-/// The `-rds` suffix is historical: RDS was the first resource to create the
-/// role, and S3 now attaches its policy to the same role so an application has
-/// a single workload identity. Renaming it would orphan existing roles.
-#[cfg(any(target_arch = "wasm32", test))]
-fn rds_role_name(namespace: &str, app: &str) -> String {
-    format!("{namespace}-{app}-rds")
-}
-
 /// AWS partition for a region, used to build ARNs.
 ///
 /// GovCloud and China resources live in separate partitions; an ARN with the
@@ -861,18 +850,6 @@ pub(crate) fn service_endpoint(default_host: &str) -> Result<Endpoint, String> {
     resolve_endpoint(raw.as_deref(), default_host)
 }
 
-/// Inline policy granting object read/write/delete and listing on one bucket.
-///
-/// `region` is the bucket's region and only selects the ARN partition — S3
-/// bucket ARNs carry no region or account.
-#[cfg(any(target_arch = "wasm32", test))]
-fn s3_access_policy_document(bucket: &str, region: &str) -> String {
-    let partition = aws_partition(region);
-    format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":"arn:{partition}:s3:::{bucket}/*"}},{{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:{partition}:s3:::{bucket}"}}]}}"#
-    )
-}
-
 /// SQS queue name with the `.fifo` suffix FIFO queues require.
 #[cfg(any(target_arch = "wasm32", test))]
 fn canonical_queue_name(name: &str, fifo: bool) -> String {
@@ -928,44 +905,6 @@ fn is_missing_queue_error(err: &str) -> bool {
 fn rds_instance_arn(region: &str, account_id: &str, identifier: &str) -> String {
     let partition = aws_partition(region);
     format!("arn:{partition}:rds:{region}:{account_id}:db:{identifier}")
-}
-
-// ── Workload inline policies ──────────────────────────────────────────────────
-//
-// One inline policy per resource type on the application's workload role.
-// deckwatch allows at most one resource of each type per application (unique
-// on application, plugin, resource_id), so a fixed name per type can't collide.
-
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) const POLICY_RDS: &str = "deckwatch-rds-connect";
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) const POLICY_S3: &str = "deckwatch-s3-access";
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) const POLICY_SQS: &str = "deckwatch-sqs-access";
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) const POLICY_SECRETS: &str = "deckwatch-secretsmanager-access";
-#[cfg(target_arch = "wasm32")]
-pub(crate) const POLICY_ECR: &str = "deckwatch-ecr-pull";
-
-/// Inline policy a provisioned resource adds to the workload role, which
-/// deprovisioning removes.
-#[cfg(any(target_arch = "wasm32", test))]
-fn resource_policy_name(resource_id: &str) -> Option<&'static str> {
-    match resource_id {
-        "rds" => Some(POLICY_RDS),
-        "s3" => Some(POLICY_S3),
-        "sqs" => Some(POLICY_SQS),
-        "secretsmanager" => Some(POLICY_SECRETS),
-        _ => None,
-    }
-}
-
-/// A workload role can be deleted only when nothing is left on it: no inline
-/// policies (from other resources, annotations, or an operator) and no attached
-/// managed policies. Anything else means the role is still in use.
-#[cfg(any(target_arch = "wasm32", test))]
-fn role_is_disposable(inline_policies: &[String], attached_policy_arns: &[String]) -> bool {
-    inline_policies.is_empty() && attached_policy_arns.is_empty()
 }
 
 // ── RDS automated backups ─────────────────────────────────────────────────────
@@ -1146,36 +1085,6 @@ fn sqs_apply_annotations(
     .collect()
 }
 
-/// Inline policy for the workload's secrets: read (`GetSecretValue`,
-/// `DescribeSecret`) on every secret in `read_arns` or `write_arns`, and
-/// `PutSecretValue` on `write_arns` only, so the app can set the values of
-/// secrets the plugin created for it. `None` when there's nothing to grant.
-#[cfg(any(target_arch = "wasm32", test))]
-fn secrets_policy_document(read_arns: &[String], write_arns: &[String]) -> Option<String> {
-    let mut readable: Vec<&String> = Vec::new();
-    for arn in read_arns.iter().chain(write_arns) {
-        if !readable.contains(&arn) {
-            readable.push(arn);
-        }
-    }
-    if readable.is_empty() {
-        return None;
-    }
-    let mut statements = vec![json!({
-        "Effect": "Allow",
-        "Action": ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
-        "Resource": readable,
-    })];
-    if !write_arns.is_empty() {
-        statements.push(json!({
-            "Effect": "Allow",
-            "Action": ["secretsmanager:PutSecretValue"],
-            "Resource": write_arns,
-        }));
-    }
-    Some(json!({ "Version": "2012-10-17", "Statement": statements }).to_string())
-}
-
 /// The owned secret ARNs the workload may write to.
 ///
 /// With `RESOURCE_NAME_PREFIX` set, only secrets named under the prefix (the
@@ -1235,6 +1144,22 @@ fn s3_apply_annotations(
         ("s3.deckwatch.io/enabled", "true"),
         ("s3.deckwatch.io/bucket-name", bucket_name),
         ("s3.deckwatch.io/region", region),
+        ("aws.deckwatch.io/app-name", app),
+        ("aws.deckwatch.io/role-name", role_name),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+/// Deployment annotations `provision()` stamps for the `iam` resource: the
+/// role-only opt-in, so every reconcile keeps the role and binds pods to the
+/// ServiceAccount, plus the names that make `apply()` use the provisioned role
+/// (`<ns>-<app>-rds`) instead of the annotation default (`<ns>-<app>-role`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn iam_apply_annotations(app: &str, role_name: &str) -> std::collections::HashMap<String, String> {
+    [
+        ("aws.deckwatch.io/enabled", "true"),
         ("aws.deckwatch.io/app-name", app),
         ("aws.deckwatch.io/role-name", role_name),
     ]
@@ -1356,7 +1281,6 @@ GRANT USAGE, CREATE ON SCHEMA public TO "{db_user}";
 struct BootstrapSpec<'a> {
     namespace: &'a str,
     app: &'a str,
-    role_arn: &'a str,
     master_secret_arn: &'a str,
     region: &'a str,
     host: &'a str,
@@ -1405,7 +1329,7 @@ fn bootstrap_job_name(app: &str, template: &serde_json::Value) -> String {
 /// immutable template. Once the TTL removes a Job, the next refresh re-runs
 /// the (idempotent) SQL.
 #[cfg(any(target_arch = "wasm32", test))]
-fn db_bootstrap_manifests(spec: &BootstrapSpec) -> Vec<serde_json::Value> {
+fn db_bootstrap_job(spec: &BootstrapSpec) -> serde_json::Value {
     let name = bootstrap_name(spec.app);
     let labels = json!({
         "app.kubernetes.io/managed-by": "deckwatch",
@@ -1424,17 +1348,6 @@ rm -f /work/master.json
 export PGUSER PGPASSWORD
 printf '%s\n' "$BOOTSTRAP_SQL" | psql -v ON_ERROR_STOP=1 -f -
 echo "database user bootstrap complete""#;
-
-    let sa = json!({
-        "apiVersion": "v1",
-        "kind": "ServiceAccount",
-        "metadata": {
-            "name": name,
-            "namespace": spec.namespace,
-            "annotations": { "eks.amazonaws.com/role-arn": spec.role_arn },
-            "labels": labels,
-        },
-    });
 
     let template = json!({
                 "metadata": { "labels": labels },
@@ -1476,7 +1389,7 @@ echo "database user bootstrap complete""#;
                 },
     });
 
-    let job = json!({
+    json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
@@ -1490,13 +1403,12 @@ echo "database user bootstrap complete""#;
             "ttlSecondsAfterFinished": 86400,
             "template": template,
         },
-    });
-
-    vec![sa, job]
+    })
 }
 
 /// Create the bootstrap IAM role (read-only access to this instance's master
-/// secret) and return the ServiceAccount + Job manifests.
+/// secret). Returns the Job's ServiceAccount, for deckwatch to create, and the
+/// Job manifest, which runs as it.
 #[cfg(target_arch = "wasm32")]
 #[allow(clippy::too_many_arguments)]
 fn db_user_bootstrap(
@@ -1508,7 +1420,7 @@ fn db_user_bootstrap(
     db_name: &str,
     db_user: &str,
     creds: &AwsCredentials,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> Result<(WantsServiceAccount, serde_json::Value), String> {
     if engine != "postgres" {
         return Err(format!(
             "automatic user creation supports postgres only, not {engine}"
@@ -1521,15 +1433,15 @@ fn db_user_bootstrap(
 
     let role_name = bootstrap_role_name(namespace, app);
     let (tags, _) = configured_resource_tags(app, namespace);
-    let role_arn = iam::ensure_role(&role_name, namespace, &bootstrap_name(app), &tags, creds)
-        .map_err(|e| format!("bootstrap IAM role {role_name}: {e}"))?;
-    iam::attach_secretsmanager_policy(
-        &role_name,
-        std::slice::from_ref(&instance.master_secret_arn),
-        &[],
-        creds,
-    )
-    .map_err(|e| format!("grant {role_name} read on master secret: {e}"))?;
+    let role_arn = identity::ensure(&role_name, namespace, &bootstrap_name(app), &tags, creds)
+        .map_err(|e| format!("bootstrap IAM role {role_name}: {e}"))?
+        .role_arn;
+    if let Some(doc) =
+        identity::secrets_access_policy(std::slice::from_ref(&instance.master_secret_arn), &[])
+    {
+        identity::grant(&role_name, identity::POLICY_SECRETS, &doc, creds)
+            .map_err(|e| format!("grant {role_name} read on master secret: {e}"))?;
+    }
 
     let cfg_or = |key: &str, default: &str| {
         config::get(key)
@@ -1541,10 +1453,10 @@ fn db_user_bootstrap(
     let awscli_image = cfg_or("DB_BOOTSTRAP_AWSCLI_IMAGE", DEFAULT_BOOTSTRAP_AWSCLI_IMAGE);
     let psql_image = cfg_or("DB_BOOTSTRAP_PSQL_IMAGE", DEFAULT_BOOTSTRAP_PSQL_IMAGE);
 
-    Ok(db_bootstrap_manifests(&BootstrapSpec {
+    let account = identity::service_account_request(&bootstrap_name(app), &role_arn);
+    let job = db_bootstrap_job(&BootstrapSpec {
         namespace,
         app,
-        role_arn: &role_arn,
         master_secret_arn: &instance.master_secret_arn,
         region: &creds.region,
         host: &instance.endpoint,
@@ -1553,7 +1465,8 @@ fn db_user_bootstrap(
         sql: &sql,
         awscli_image: &awscli_image,
         psql_image: &psql_image,
-    }))
+    });
+    Ok((account, job))
 }
 
 fn engine_port(engine: &str) -> u16 {
@@ -1847,31 +1760,6 @@ impl AwsConfig {
     }
 }
 
-// ── ServiceAccount YAML ───────────────────────────────────────────────────────
-
-/// Build a Kubernetes `ServiceAccount` manifest with an IRSA role annotation.
-///
-/// Used by `provision()`, which has no structured `WantsServiceAccount` path.
-/// Only emitted once the IAM role is confirmed to exist.
-#[cfg(target_arch = "wasm32")]
-fn service_account_yaml(sa_name: &str, role_arn: &str, namespace: &str) -> serde_json::Value {
-    json!({
-        "apiVersion": "v1",
-        "kind": "ServiceAccount",
-        "metadata": {
-            "name": sa_name,
-            "namespace": namespace,
-            "annotations": {
-                "eks.amazonaws.com/role-arn": role_arn,
-            },
-            "labels": {
-                "managed-by": "deckwatch",
-                "plugin": "deckwatch-plugin-aws",
-            },
-        },
-    })
-}
-
 // ── apply_inner (pure — no AWS API calls) ─────────────────────────────────────
 
 /// Build a [`PluginResult`] purely from context annotations, without making any
@@ -2009,11 +1897,11 @@ fn apply_with_aws(
         );
     }
 
-    let sa = workload_sa_name(&cfg.app_name);
+    let sa = service_account_name(&cfg.app_name);
 
     // ── 1. Ensure IAM role (OIDC-scoped trust policy) ─────────────────────────
-    let role_arn = match iam::ensure_role(&cfg.role_name, &ctx.namespace, &sa, &tags, creds) {
-        Ok(arn) => arn,
+    let role_arn = match identity::ensure(&cfg.role_name, &ctx.namespace, &sa, &tags, creds) {
+        Ok(identity) => identity.role_arn,
         Err(e) => {
             log!(
                 LogLevel::Error,
@@ -2021,6 +1909,17 @@ fn apply_with_aws(
             );
             // Fall back to static result so the deployment isn't blocked.
             return apply_inner_with_prefixes(ctx, bucket_prefix, resource_prefix);
+        }
+    };
+    // Each resource's inline policy on the role. A failed grant is logged and
+    // retried on the next reconcile; it doesn't block the deployment.
+    let grant = |policy: &str, document: &str| {
+        if let Err(e) = identity::grant(&cfg.role_name, policy, document, creds) {
+            log!(
+                LogLevel::Warn,
+                "deckwatch-plugin-aws: put {policy} on {}: {e}",
+                cfg.role_name
+            );
         }
     };
 
@@ -2035,18 +1934,13 @@ fn apply_with_aws(
                 // known once the instance exists; the next reconcile attaches it.
                 if rds_cfg.iam_auth && !instance.resource_id.is_empty() {
                     let db_user = rds_db_user(true, &cfg.app_name);
-                    if let Err(e) = iam::attach_rds_policy(
-                        &cfg.role_name,
+                    let doc = identity::rds_connect_policy(
+                        &creds.region,
+                        &identity::plugin_account(),
                         &instance.resource_id,
                         &db_user,
-                        &creds.region,
-                        creds,
-                    ) {
-                        log!(
-                            LogLevel::Warn,
-                            "deckwatch-plugin-aws: attach_rds_policy: {e}"
-                        );
-                    }
+                    );
+                    grant(identity::POLICY_RDS, &doc);
                 }
                 if let Some(ref schedule) = rds_cfg.snapshot_schedule {
                     if let Err(e) = backup::configure_backup(
@@ -2088,14 +1982,10 @@ fn apply_with_aws(
         .name;
         match s3::ensure_bucket(s3_cfg, &full_bucket, &tags, creds) {
             Ok(()) => {
-                if let Err(e) =
-                    iam::attach_s3_policy(&cfg.role_name, &full_bucket, &s3_cfg.region, creds)
-                {
-                    log!(
-                        LogLevel::Warn,
-                        "deckwatch-plugin-aws: attach_s3_policy: {e}"
-                    );
-                }
+                grant(
+                    identity::POLICY_S3,
+                    &identity::s3_access_policy(&full_bucket, &s3_cfg.region),
+                );
             }
             Err(e) => {
                 log!(LogLevel::Error, "deckwatch-plugin-aws: ensure_bucket: {e}");
@@ -2126,12 +2016,10 @@ fn apply_with_aws(
         queue_name = canonical_queue_name(&resolved_cfg.queue_name, resolved_cfg.fifo);
         match sqs::ensure_queue(&resolved_cfg, &tags, creds) {
             Ok(info) => {
-                if let Err(e) = iam::attach_sqs_policy(&cfg.role_name, &info.queue_arn, creds) {
-                    log!(
-                        LogLevel::Warn,
-                        "deckwatch-plugin-aws: attach_sqs_policy: {e}"
-                    );
-                }
+                grant(
+                    identity::POLICY_SQS,
+                    &identity::sqs_access_policy(&info.queue_arn),
+                );
                 info.queue_url
             }
             Err(e) => {
@@ -2145,12 +2033,7 @@ fn apply_with_aws(
 
     // ── 5. ECR ────────────────────────────────────────────────────────────────
     if cfg.ecr_enabled {
-        if let Err(e) = iam::attach_ecr_policy(&cfg.role_name, creds) {
-            log!(
-                LogLevel::Warn,
-                "deckwatch-plugin-aws: attach_ecr_policy: {e}"
-            );
-        }
+        grant(identity::POLICY_ECR, &identity::ecr_pull_policy());
     }
 
     // ── 6. Secrets Manager ────────────────────────────────────────────────────
@@ -2191,16 +2074,9 @@ fn apply_with_aws(
             String::new()
         };
 
-        if !all_arns.is_empty() {
-            let writable = writable_secret_arns(&owned, resource_prefix);
-            if let Err(e) =
-                iam::attach_secretsmanager_policy(&cfg.role_name, &all_arns, &writable, creds)
-            {
-                log!(
-                    LogLevel::Warn,
-                    "deckwatch-plugin-aws: attach_secretsmanager_policy: {e}"
-                );
-            }
+        let writable = writable_secret_arns(&owned, resource_prefix);
+        if let Some(doc) = identity::secrets_access_policy(&all_arns, &writable) {
+            grant(identity::POLICY_SECRETS, &doc);
         }
 
         created_arn
@@ -2331,7 +2207,13 @@ pub fn metadata() -> FnResult<Json<PluginMetadata>> {
             ConfigField { key: "DB_BOOTSTRAP_AWSCLI_IMAGE".into(), label: "DB Bootstrap AWS CLI Image".into(), description: "Image for the init container that reads the RDS master secret when creating the IAM database user.".into(), field_type: ConfigFieldType::String, default: Some(DEFAULT_BOOTSTRAP_AWSCLI_IMAGE.into()), required: false, options: vec![], env_source: None },
             ConfigField { key: "DB_BOOTSTRAP_PSQL_IMAGE".into(), label: "DB Bootstrap psql Image".into(), description: "Image with psql used to create the IAM database user. Match or exceed the RDS engine major version.".into(), field_type: ConfigFieldType::String, default: Some(DEFAULT_BOOTSTRAP_PSQL_IMAGE.into()), required: false, options: vec![], env_source: None },
         ],
-        resources: vec![rds_resource(), s3_resource(), sqs_resource(), secretsmanager_resource()],
+        resources: vec![
+            iam_resource(),
+            rds_resource(),
+            s3_resource(),
+            sqs_resource(),
+            secretsmanager_resource(),
+        ],
         mcp_tuning_fields: vec![
             McpTuningField {
                 key: "rds_naming_convention".into(),
@@ -2378,6 +2260,21 @@ pub fn metadata() -> FnResult<Json<PluginMetadata>> {
 // must be testable on the host target to catch metadata() regressions.
 // `pub` so the host compiler doesn't flag them as dead code (they're used by
 // `metadata()` which is wasm32-only, and by host-side unit tests).
+
+pub fn iam_resource() -> PluginResource {
+    PluginResource {
+        id: "iam".into(),
+        label: "IAM Role".into(),
+        icon: "mdi-shield-account".into(),
+        description: "Create this application's IAM role and IRSA ServiceAccount, with no \
+                      permissions. Other resources add their policies to the same role; \
+                      attach your own inline policies (named manual-<purpose>) for anything else."
+            .into(),
+        singleton: true,
+        fields: vec![],
+        output_keys: vec!["IAM_ROLE_ARN".into(), "IAM_SA_NAME".into()],
+    }
+}
 
 pub fn rds_resource() -> PluginResource {
     PluginResource {
@@ -2561,63 +2458,6 @@ pub fn secretsmanager_resource() -> PluginResource {
 
 // ── WASM entry point: provision ───────────────────────────────────────────────
 
-/// Bind a provisioned resource to the application's workload identity.
-///
-/// Ensures the app role `<ns>-<app>-rds` exists and trusts `<app>-aws-sa`,
-/// runs `attach` to put the resource's inline policy on it, and emits the
-/// ServiceAccount. Records `<state_prefix>_ROLE_ARN` and `<state_prefix>_SA_NAME`.
-/// Failures become warnings: the resource itself still exists, and the next
-/// reconcile (via the stamped annotations) retries the grant.
-///
-/// Returns the role name, for the caller's apply() annotations.
-#[cfg(target_arch = "wasm32")]
-fn bind_workload_identity(
-    req: &ResourceProvisionRequest,
-    creds: &AwsCredentials,
-    result: &mut ResourceProvisionResult,
-    state_prefix: &str,
-    what: &str,
-    tags: &[(String, String)],
-    attach: impl FnOnce(&str) -> Result<(), String>,
-) -> String {
-    let role_name = rds_role_name(&req.namespace, &req.application_name);
-    let sa_name = workload_sa_name(&req.application_name);
-    match iam::ensure_role(&role_name, &req.namespace, &sa_name, tags, creds) {
-        Ok(role_arn) => {
-            if let Err(e) = attach(&role_name) {
-                log!(
-                    LogLevel::Warn,
-                    "deckwatch-plugin-aws: attach access policy for {what}: {e}"
-                );
-                result.warnings.push(format!(
-                    "attach access policy for {what} to {role_name}: {e}"
-                ));
-            }
-            result
-                .state
-                .insert(format!("{state_prefix}_ROLE_ARN"), role_arn.clone());
-            result
-                .state
-                .insert(format!("{state_prefix}_SA_NAME"), sa_name.clone());
-            result.kubernetes_resources.push(service_account_yaml(
-                &sa_name,
-                &role_arn,
-                &req.namespace,
-            ));
-        }
-        Err(e) => {
-            log!(
-                LogLevel::Warn,
-                "deckwatch-plugin-aws: ensure_role for {what}: {e}"
-            );
-            result.warnings.push(format!(
-                "IAM role {role_name} not created; pods cannot access {what} until it exists: {e}"
-            ));
-        }
-    }
-    role_name
-}
-
 /// Provision a single infrastructure resource on behalf of an application.
 ///
 /// Called by deckwatch when an operator submits the provisioning form for a
@@ -2647,6 +2487,25 @@ pub fn provision(
     }
 
     match req.resource_id.as_str() {
+        "iam" => {
+            // The role is the whole resource, so failing to create it is an
+            // error rather than the warning other resources give.
+            let role_name = identity::role_name(&req.namespace, &req.application_name);
+            let sa_name = service_account_name(&req.application_name);
+            match identity::ensure(&role_name, &req.namespace, &sa_name, &tags, &creds) {
+                Ok(identity) => {
+                    identity::record(&identity, "IAM", &mut result);
+                    result
+                        .deployment_annotations
+                        .extend(iam_apply_annotations(&req.application_name, &role_name));
+                }
+                Err(e) => {
+                    result
+                        .errors
+                        .push(format!("IAM role {role_name} not created: {e}"));
+                }
+            }
+        }
         "rds" => {
             let identifier = req
                 .fields
@@ -2711,7 +2570,7 @@ pub fn provision(
             };
 
             let db_user = rds_db_user(iam_auth, &req.application_name);
-            let role_name = rds_role_name(&req.namespace, &req.application_name);
+            let role_name = identity::role_name(&req.namespace, &req.application_name);
 
             match rds::ensure_instance(&cfg, &tags, &creds) {
                 Ok(instance) => {
@@ -2728,72 +2587,47 @@ pub fn provision(
                         // the application pod can generate RDS IAM auth tokens without
                         // storing any credentials.
                         if iam_auth && !resource_id.is_empty() {
-                            let sa_name = workload_sa_name(&req.application_name);
-                            match iam::ensure_role(
-                                &role_name,
-                                &req.namespace,
-                                &sa_name,
-                                &tags,
+                            let doc = identity::rds_connect_policy(
+                                &creds.region,
+                                &identity::plugin_account(),
+                                &resource_id,
+                                &db_user,
+                            );
+                            let bound = identity::bind(
+                                &req,
                                 &creds,
-                            ) {
-                                Ok(role_arn) => {
-                                    if let Err(e) = iam::attach_rds_policy(
-                                        &role_name,
-                                        &resource_id,
-                                        &db_user,
-                                        &creds.region,
-                                        &creds,
-                                    ) {
+                                &mut result,
+                                "DB",
+                                &format!("RDS instance {identifier} with IAM auth"),
+                                &tags,
+                                Some((identity::POLICY_RDS, &doc)),
+                            );
+                            if bound.is_some() {
+                                // Create the IAM-auth database user. Nothing else
+                                // does, and without it Postgres rejects the token.
+                                match db_user_bootstrap(
+                                    &req.namespace,
+                                    &req.application_name,
+                                    &engine,
+                                    &instance,
+                                    &port,
+                                    &db_name,
+                                    &db_user,
+                                    &creds,
+                                ) {
+                                    Ok((account, job)) => {
+                                        result.wants_service_accounts.push(account);
+                                        result.kubernetes_resources.push(job);
+                                    }
+                                    Err(e) => {
                                         log!(
                                             LogLevel::Warn,
-                                            "deckwatch-plugin-aws: attach_rds_policy: {e}"
+                                            "deckwatch-plugin-aws: db user bootstrap: {e}"
                                         );
                                         result.warnings.push(format!(
-                                            "attach rds-db:connect policy to {role_name}: {e}"
-                                        ));
-                                    }
-                                    result.state.insert("DB_ROLE_ARN".into(), role_arn.clone());
-                                    result.kubernetes_resources.push(service_account_yaml(
-                                        &sa_name,
-                                        &role_arn,
-                                        &req.namespace,
-                                    ));
-                                    result.state.insert("DB_SA_NAME".into(), sa_name);
-
-                                    // Create the IAM-auth database user. Nothing else
-                                    // does, and without it Postgres rejects the token.
-                                    match db_user_bootstrap(
-                                        &req.namespace,
-                                        &req.application_name,
-                                        &engine,
-                                        &instance,
-                                        &port,
-                                        &db_name,
-                                        &db_user,
-                                        &creds,
-                                    ) {
-                                        Ok(resources) => {
-                                            result.kubernetes_resources.extend(resources)
-                                        }
-                                        Err(e) => {
-                                            log!(
-                                                LogLevel::Warn,
-                                                "deckwatch-plugin-aws: db user bootstrap: {e}"
-                                            );
-                                            result.warnings.push(format!(
                                                 "database user {db_user} not bootstrapped; create it and GRANT rds_iam manually: {e}"
                                             ));
-                                        }
                                     }
-                                }
-                                Err(e) => {
-                                    log!(
-                                        LogLevel::Warn,
-                                        "deckwatch-plugin-aws: ensure_role for RDS: {e}"
-                                    );
-                                    result.warnings.push(format!(
-                                        "IAM role {role_name} not created; pods cannot use RDS IAM auth until it exists: {e}"
-                                    ));
                                 }
                             }
                         }
@@ -2892,14 +2726,18 @@ pub fn provision(
                     // Grant the application's workload role access to the bucket.
                     // Same role and ServiceAccount as every other resource of the
                     // app, so an application has one identity.
-                    let role_name = bind_workload_identity(
+                    let role_name = identity::role_name(&req.namespace, &req.application_name);
+                    identity::bind(
                         &req,
                         &creds,
                         &mut result,
                         "S3",
                         &format!("S3 bucket {full_bucket}"),
                         &tags,
-                        |role| iam::attach_s3_policy(role, &full_bucket, &region, &creds),
+                        Some((
+                            identity::POLICY_S3,
+                            &identity::s3_access_policy(&full_bucket, &region),
+                        )),
                     );
 
                     result.state.insert("S3_BUCKET".into(), full_bucket.clone());
@@ -2975,14 +2813,18 @@ pub fn provision(
                         .next_back()
                         .unwrap_or("")
                         .to_string();
-                    let role_name = bind_workload_identity(
+                    let role_name = identity::role_name(&req.namespace, &req.application_name);
+                    identity::bind(
                         &req,
                         &creds,
                         &mut result,
                         "SQS",
                         &format!("SQS queue {name}"),
                         &tags,
-                        |role| iam::attach_sqs_policy(role, &info.queue_arn, &creds),
+                        Some((
+                            identity::POLICY_SQS,
+                            &identity::sqs_access_policy(&info.queue_arn),
+                        )),
                     );
                     result.state.insert("QUEUE_URL".into(), info.queue_url);
                     result.state.insert("QUEUE_NAME".into(), name);
@@ -3025,21 +2867,19 @@ pub fn provision(
             );
             match secretsmanager::ensure_secret(&secret_name, &desc, &tags, &creds) {
                 Ok(arn) => {
-                    let role_name = bind_workload_identity(
+                    let role_name = identity::role_name(&req.namespace, &req.application_name);
+                    let doc = identity::secrets_access_policy(
+                        std::slice::from_ref(&arn),
+                        std::slice::from_ref(&arn),
+                    );
+                    identity::bind(
                         &req,
                         &creds,
                         &mut result,
                         "SM",
                         &format!("secret {secret_name}"),
                         &tags,
-                        |role| {
-                            iam::attach_secretsmanager_policy(
-                                role,
-                                std::slice::from_ref(&arn),
-                                std::slice::from_ref(&arn),
-                                &creds,
-                            )
-                        },
+                        doc.as_deref().map(|d| (identity::POLICY_SECRETS, d)),
                     );
                     // Grant-only annotation: apply() re-asserts read access to
                     // this ARN and never creates a secret.
@@ -3102,6 +2942,9 @@ pub fn deprovision(
 
     // Whether the workload's IAM access to this resource should be revoked.
     let revoke_access = match req.resource_id.as_str() {
+        // No AWS resource of its own: removing it deletes the role, unless
+        // other resources' or hand-added policies are still on it.
+        "iam" => true,
         "rds" => {
             // Same identifier logic as provision(): fields, then the default.
             let identifier = req
@@ -3230,124 +3073,11 @@ pub fn deprovision(
     };
 
     if revoke_access {
-        revoke_workload_access(&req, &creds, &mut result, &mut notes);
+        identity::revoke(&req, &creds, &mut result, &mut notes);
     }
 
     result.message = notes.join(" ");
     Ok(Json(result))
-}
-
-/// Remove the resource's inline policy from the app's workload role, then
-/// delete the role if nothing is left on it. For RDS, also remove the DB
-/// bootstrap Job's role, which exists only to read that instance's secret.
-#[cfg(target_arch = "wasm32")]
-fn revoke_workload_access(
-    req: &ResourceDeprovisionRequest,
-    creds: &AwsCredentials,
-    result: &mut ResourceDeprovisionResult,
-    notes: &mut Vec<String>,
-) {
-    let role = rds_role_name(&req.namespace, &req.application_name);
-    if let Some(policy) = resource_policy_name(&req.resource_id) {
-        remove_role_policies(&role, &[policy], creds, result, notes);
-    }
-    if delete_role_if_unused(&role, creds, result, notes) {
-        notes.push(format!(
-            "ServiceAccount {}-aws-sa still exists and now refers to a deleted role; \
-             delete it with kubectl (deckwatch can't yet remove Kubernetes objects for plugins).",
-            req.application_name
-        ));
-    }
-
-    if req.resource_id == "rds" {
-        // The bootstrap role carries only its own policy; remove all of it.
-        let bootstrap = bootstrap_role_name(&req.namespace, &req.application_name);
-        remove_role_policies(&bootstrap, &[], creds, result, notes);
-        delete_role_if_unused(&bootstrap, creds, result, notes);
-    }
-}
-
-/// Delete inline policies from `role`: the named ones, or all of them when
-/// `only` is empty. Returns quietly if the role doesn't exist.
-///
-/// Lists before deleting: path-scoped IAM grants (e.g. `role/deckwatch-plugin/*`)
-/// authorize calls on a missing role against `role/<name>`, so
-/// `DeleteRolePolicy` on a missing role returns AccessDenied rather than
-/// NoSuchEntity. `ListRolePolicies` is read-only and can be granted on `role/*`.
-#[cfg(target_arch = "wasm32")]
-fn remove_role_policies(
-    role: &str,
-    only: &[&str],
-    creds: &AwsCredentials,
-    result: &mut ResourceDeprovisionResult,
-    notes: &mut Vec<String>,
-) {
-    let existing = match iam::list_role_policies(role, creds) {
-        Ok(Some(policies)) => policies,
-        Ok(None) => return,
-        Err(e) => {
-            result.errors.push(format!("list policies on {role}: {e}"));
-            return;
-        }
-    };
-    for policy in existing
-        .iter()
-        .filter(|p| only.is_empty() || only.contains(&p.as_str()))
-    {
-        match iam::delete_role_policy(role, policy, creds) {
-            Ok(true) => notes.push(format!("Removed policy {policy} from IAM role {role}.")),
-            Ok(false) => {}
-            Err(e) => result
-                .errors
-                .push(format!("remove policy {policy} from {role}: {e}")),
-        }
-    }
-}
-
-/// Delete `role` if it has no inline or attached policies left. Returns true
-/// if it was deleted.
-#[cfg(target_arch = "wasm32")]
-fn delete_role_if_unused(
-    role: &str,
-    creds: &AwsCredentials,
-    result: &mut ResourceDeprovisionResult,
-    notes: &mut Vec<String>,
-) -> bool {
-    let inline = match iam::list_role_policies(role, creds) {
-        Ok(Some(policies)) => policies,
-        Ok(None) => return false,
-        Err(e) => {
-            result.errors.push(format!("list policies on {role}: {e}"));
-            return false;
-        }
-    };
-    let attached = match iam::list_attached_role_policy_arns(role, creds) {
-        Ok(arns) => arns,
-        Err(e) => {
-            result
-                .errors
-                .push(format!("list attached policies on {role}: {e}"));
-            return false;
-        }
-    };
-    if !role_is_disposable(&inline, &attached) {
-        notes.push(format!(
-            "Kept IAM role {role}: {} other policy(ies) still attached.",
-            inline.len() + attached.len()
-        ));
-        return false;
-    }
-    match iam::delete_role(role, creds) {
-        Ok(true) => {
-            notes.push(format!("Deleted IAM role {role} (no policies left)."));
-            true
-        }
-        Ok(false) => false,
-        Err(e) => {
-            result.errors.push(format!("delete IAM role {role}: {e}"));
-            false
-        }
-    }
 }
 
 /// Provision AWS resources and return env vars / Kubernetes resources for the
@@ -3586,7 +3316,7 @@ mod tests {
             &[("app", "backend")],
         );
         let cfg = AwsConfig::from_context(&c);
-        assert_eq!(workload_sa_name(&cfg.app_name), "backend-aws-sa");
+        assert_eq!(service_account_name(&cfg.app_name), "backend-aws-sa");
     }
 
     // 9. RDS identifier defaults to <namespace>-<deployment>-db (≤ 63 chars).
@@ -3662,7 +3392,7 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.app_name, "radiation-db");
         assert_eq!(cfg.role_name, "rad-radiation-db-rds");
-        assert_eq!(workload_sa_name(&cfg.app_name), "radiation-db-aws-sa");
+        assert_eq!(service_account_name(&cfg.app_name), "radiation-db-aws-sa");
         let rds = cfg.rds.expect("rds must be enabled");
         assert_eq!(rds.identifier, "rad-radiation-db");
         assert_eq!(rds.db_name, "radiation");
@@ -3671,6 +3401,33 @@ mod tests {
         let result = apply_inner(&c, "");
         assert_eq!(find_env(&result, "POSTGRES_USER"), Some("radiation-db"));
         assert_eq!(find_env(&result, "DB_NAME"), Some("radiation"));
+    }
+
+    // The iam resource stamps the role-only opt-in. apply() must then manage
+    // the provisioned role (not the annotation default) and nothing else.
+    #[test]
+    fn iam_annotations_give_a_role_only_identity() {
+        let anns = iam_apply_annotations("gallery", "media-gallery-rds");
+        let pairs: Vec<(&str, &str)> = anns.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let c = ctx_with_labels(&pairs, &[("app", "some-other-label")]);
+        let cfg = AwsConfig::from_context(&c);
+
+        assert!(cfg.enabled);
+        assert_eq!(cfg.app_name, "gallery");
+        assert_eq!(cfg.role_name, "media-gallery-rds");
+        assert_eq!(cfg.role_name, identity::role_name("media", "gallery"));
+        assert_eq!(service_account_name(&cfg.app_name), "gallery-aws-sa");
+        assert!(cfg.rds.is_none());
+        assert!(cfg.s3.is_none());
+        assert!(cfg.sqs.is_none());
+        assert!(cfg.secretsmanager.is_none());
+        assert!(!cfg.ecr_enabled);
+
+        // Without AWS the role isn't confirmed, so pods must keep their
+        // ServiceAccount, and there are no resource env vars to inject.
+        let result = apply_inner(&c, "");
+        assert!(result.wants_service_account.is_none());
+        assert!(result.env_vars.is_empty(), "{:?}", result.env_vars);
     }
 
     // ── AWS_ENDPOINT_URL override ─────────────────────────────────────────────
@@ -4071,7 +3828,7 @@ mod tests {
     // same queue, so reconciles keep the queue policy on the app role.
     #[test]
     fn sqs_apply_annotations_round_trip_through_apply() {
-        let role = rds_role_name("orders", "orders");
+        let role = identity::role_name("orders", "orders");
         let anns = sqs_apply_annotations("orders", "orders-events", true, 45, 7, &role);
         let pairs: Vec<(&str, &str)> = anns.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let cfg = AwsConfig::from_context(&ctx(&pairs));
@@ -4123,8 +3880,11 @@ mod tests {
             "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:shared/db-ZyXwVu"
                 .to_string();
         let doc: serde_json::Value = serde_json::from_str(
-            &secrets_policy_document(std::slice::from_ref(&shared), std::slice::from_ref(&owned))
-                .unwrap(),
+            &identity::secrets_access_policy(
+                std::slice::from_ref(&shared),
+                std::slice::from_ref(&owned),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -4143,18 +3903,21 @@ mod tests {
 
         // Read-only when nothing is owned (e.g. the RDS bootstrap role).
         let ro: serde_json::Value = serde_json::from_str(
-            &secrets_policy_document(std::slice::from_ref(&shared), &[]).unwrap(),
+            &identity::secrets_access_policy(std::slice::from_ref(&shared), &[]).unwrap(),
         )
         .unwrap();
         assert_eq!(ro["Statement"].as_array().unwrap().len(), 1);
         // An ARN in both lists is listed once for read.
         let both: serde_json::Value = serde_json::from_str(
-            &secrets_policy_document(std::slice::from_ref(&owned), std::slice::from_ref(&owned))
-                .unwrap(),
+            &identity::secrets_access_policy(
+                std::slice::from_ref(&owned),
+                std::slice::from_ref(&owned),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(both["Statement"][0]["Resource"], json!([owned]));
-        assert_eq!(secrets_policy_document(&[], &[]), None);
+        assert_eq!(identity::secrets_access_policy(&[], &[]), None);
     }
 
     // With a prefix, write access is limited to the plugin's own namespace, so
@@ -4189,15 +3952,27 @@ mod tests {
     }
 
     #[test]
-    fn every_provisionable_resource_has_a_policy_to_remove() {
-        assert_eq!(resource_policy_name("rds"), Some("deckwatch-rds-connect"));
-        assert_eq!(resource_policy_name("s3"), Some("deckwatch-s3-access"));
-        assert_eq!(resource_policy_name("sqs"), Some("deckwatch-sqs-access"));
+    fn each_resource_type_has_its_own_policy_to_remove() {
         assert_eq!(
-            resource_policy_name("secretsmanager"),
+            identity::resource_policy_name("rds"),
+            Some("deckwatch-rds-connect")
+        );
+        assert_eq!(
+            identity::resource_policy_name("s3"),
+            Some("deckwatch-s3-access")
+        );
+        assert_eq!(
+            identity::resource_policy_name("sqs"),
+            Some("deckwatch-sqs-access")
+        );
+        assert_eq!(
+            identity::resource_policy_name("secretsmanager"),
             Some("deckwatch-secretsmanager-access")
         );
-        assert_eq!(resource_policy_name("unknown"), None);
+        // The iam resource puts no policy on the role, so removing it must not
+        // delete any (other resources' or hand-added ones stay).
+        assert_eq!(identity::resource_policy_name("iam"), None);
+        assert_eq!(identity::resource_policy_name("unknown"), None);
     }
 
     // The role is shared by every resource of the app; it may only go once
@@ -4205,12 +3980,12 @@ mod tests {
     #[test]
     fn role_is_disposable_only_when_nothing_is_left() {
         let none: Vec<String> = vec![];
-        assert!(role_is_disposable(&none, &none));
-        assert!(!role_is_disposable(
+        assert!(identity::role_is_disposable(&none, &none));
+        assert!(!identity::role_is_disposable(
             &["deckwatch-rds-connect".into()],
             &none
         ));
-        assert!(!role_is_disposable(
+        assert!(!identity::role_is_disposable(
             &none,
             &["arn:aws:iam::aws:policy/ReadOnlyAccess".into()]
         ));
@@ -4319,7 +4094,7 @@ mod tests {
     // hardcode arn:aws:s3:::, which never matches a GovCloud bucket.
     #[test]
     fn s3_policy_uses_govcloud_partition() {
-        let doc = s3_access_policy_document("acme-atlas-artifacts", "us-gov-west-1");
+        let doc = identity::s3_access_policy("acme-atlas-artifacts", "us-gov-west-1");
         assert_eq!(
             policy_resources(&doc),
             vec![
@@ -4332,7 +4107,7 @@ mod tests {
 
     #[test]
     fn s3_policy_commercial_partition_unchanged() {
-        let doc = s3_access_policy_document("assets", "us-east-1");
+        let doc = identity::s3_access_policy("assets", "us-east-1");
         assert_eq!(
             policy_resources(&doc),
             vec!["arn:aws:s3:::assets/*", "arn:aws:s3:::assets"]
@@ -4401,7 +4176,7 @@ mod tests {
 
         // After the fix: provision("s3") additionally stamps these. The provision
         // request had bucket_name=acme-atlas-artifacts with an empty BUCKET_PREFIX.
-        let role = rds_role_name("atlas", "atlas");
+        let role = identity::role_name("atlas", "atlas");
         let stamped = s3_apply_annotations("atlas", "acme-atlas-artifacts", "us-gov-west-1", &role);
         let mut anns: HashMap<&str, &str> = gov_atlas_backend_annotations().into_iter().collect();
         anns.extend(stamped.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -4411,7 +4186,7 @@ mod tests {
 
         // Same role and SA the pods already use — no second identity is created.
         assert_eq!(cfg.role_name, "atlas-atlas-rds");
-        assert_eq!(workload_sa_name(&cfg.app_name), "atlas-aws-sa");
+        assert_eq!(service_account_name(&cfg.app_name), "atlas-aws-sa");
 
         let s3 = cfg.s3.expect("apply() must now see S3 as enabled");
         assert_eq!(s3.region, "us-gov-west-1");
@@ -4421,7 +4196,7 @@ mod tests {
         let full_bucket = format!("{bucket_prefix}{}", s3.bucket_name);
         assert_eq!(full_bucket, "acme-atlas-artifacts");
         assert_eq!(
-            policy_resources(&s3_access_policy_document(&full_bucket, &s3.region)),
+            policy_resources(&identity::s3_access_policy(&full_bucket, &s3.region)),
             vec![
                 "arn:aws-us-gov:s3:::acme-atlas-artifacts/*",
                 "arn:aws-us-gov:s3:::acme-atlas-artifacts",
@@ -4448,7 +4223,7 @@ mod tests {
     // order deckwatch applies them in cannot point apply() at a different role.
     #[test]
     fn rds_and_s3_annotations_agree_on_role() {
-        let role = rds_role_name("atlas", "atlas");
+        let role = identity::role_name("atlas", "atlas");
         let rds = rds_apply_annotations(
             "atlas",
             "atlas-db",
@@ -4485,6 +4260,16 @@ mod tests {
             result.outputs.contains_key("role_arn"),
             "outputs must always contain 'role_arn'"
         );
+    }
+
+    // The iam resource has nothing to configure: it is the role itself.
+    #[test]
+    fn iam_resource_declares_the_role_and_no_fields() {
+        let r = iam_resource();
+        assert_eq!(r.id, "iam");
+        assert!(r.singleton, "an application has one workload role");
+        assert!(r.fields.is_empty());
+        assert_eq!(r.output_keys, vec!["IAM_ROLE_ARN", "IAM_SA_NAME"]);
     }
 
     // 14. rds_resource() declares the expected fields — catches metadata() regressions.
@@ -4649,13 +4434,13 @@ mod tests {
         assert!(bootstrap_sql("my-app-2", "App_db1").is_ok());
     }
 
-    fn sample_bootstrap() -> Vec<serde_json::Value> {
+    fn sample_bootstrap() -> serde_json::Value {
         let sql = bootstrap_sql("radiation-db", "radiation").unwrap();
-        db_bootstrap_manifests(&BootstrapSpec {
+        db_bootstrap_job(&BootstrapSpec {
             namespace: "rad",
             app: "radiation-db",
-            role_arn: "arn:aws-us-gov:iam::123456789012:role/deckwatch-plugin/rad-radiation-db-rds-bootstrap",
-            master_secret_arn: "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:rds!db-abc",
+            master_secret_arn:
+                "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:rds!db-abc",
             region: "us-gov-west-1",
             host: "rad-radiation-db.example.rds.amazonaws.com",
             port: "5432",
@@ -4667,19 +4452,10 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_emits_dedicated_irsa_sa_and_job() {
-        let out = sample_bootstrap();
-        assert_eq!(out.len(), 2);
-        let (sa, job) = (&out[0], &out[1]);
-
-        assert_eq!(sa["kind"], "ServiceAccount");
-        assert_eq!(sa["metadata"]["name"], "radiation-db-db-bootstrap");
-        assert_eq!(sa["metadata"]["namespace"], "rad");
-        assert!(sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"]
-            .as_str()
-            .unwrap()
-            .ends_with("/rad-radiation-db-rds-bootstrap"));
-
+    // The plugin emits only the Job. Its ServiceAccount is requested from
+    // deckwatch (wants_service_accounts), which manages ServiceAccounts.
+    fn bootstrap_emits_a_job_that_runs_as_its_own_service_account() {
+        let job = &sample_bootstrap();
         assert_eq!(job["apiVersion"], "batch/v1");
         assert_eq!(job["kind"], "Job");
         let job_name = job["metadata"]["name"].as_str().unwrap();
@@ -4698,8 +4474,8 @@ mod tests {
 
     #[test]
     fn bootstrap_job_wires_secret_and_connection_without_embedding_credentials() {
-        let out = sample_bootstrap();
-        let pod = &out[1]["spec"]["template"]["spec"];
+        let job = sample_bootstrap();
+        let pod = &job["spec"]["template"]["spec"];
         let env = |c: &serde_json::Value, k: &str| -> Option<String> {
             c["env"].as_array()?.iter().find(|e| e["name"] == k)?["value"]
                 .as_str()
@@ -4730,8 +4506,8 @@ mod tests {
         );
 
         // The secret is only ever referenced by ARN; nothing secret-shaped is
-        // serialized into the manifests.
-        let all = serde_json::to_string(&out).unwrap();
+        // serialized into the Job.
+        let all = serde_json::to_string(&job).unwrap();
         assert!(!all.to_lowercase().contains("\"password\":"));
         assert!(!all.contains("\"kind\":\"Secret\""));
     }
@@ -4746,8 +4522,8 @@ mod tests {
     fn bootstrap_values_survive_kubernetes_variable_expansion() {
         let sql = bootstrap_sql("radiation-db", "radiation").unwrap();
         assert!(sql.contains("DO $$"));
-        let out = sample_bootstrap();
-        let pod = &out[1]["spec"]["template"]["spec"];
+        let job = sample_bootstrap();
+        let pod = &job["spec"]["template"]["spec"];
         let env_sql = pod["containers"][0]["env"]
             .as_array()
             .unwrap()
@@ -4772,16 +4548,16 @@ mod tests {
         let a = sample_bootstrap();
         let b = sample_bootstrap();
         assert_eq!(
-            a[1]["metadata"]["name"], b[1]["metadata"]["name"],
+            a["metadata"]["name"], b["metadata"]["name"],
             "stable for identical spec"
         );
 
         let sql = bootstrap_sql("radiation-db", "radiation").unwrap();
-        let changed = db_bootstrap_manifests(&BootstrapSpec {
+        let changed = db_bootstrap_job(&BootstrapSpec {
             namespace: "rad",
             app: "radiation-db",
-            role_arn: "arn:aws-us-gov:iam::123456789012:role/deckwatch-plugin/rad-radiation-db-rds-bootstrap",
-            master_secret_arn: "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:rds!db-abc",
+            master_secret_arn:
+                "arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:secret:rds!db-abc",
             region: "us-gov-west-1",
             host: "rad-radiation-db.example.rds.amazonaws.com",
             port: "5432",
@@ -4791,11 +4567,14 @@ mod tests {
             psql_image: "postgres:other",
         });
         assert_ne!(
-            a[1]["metadata"]["name"], changed[1]["metadata"]["name"],
+            a["metadata"]["name"], changed["metadata"]["name"],
             "new spec, new Job"
         );
-        // The SA name is unaffected by spec changes.
-        assert_eq!(a[0]["metadata"]["name"], changed[0]["metadata"]["name"]);
+        // The ServiceAccount it runs as is unaffected by spec changes.
+        assert_eq!(
+            a["spec"]["template"]["spec"]["serviceAccountName"],
+            changed["spec"]["template"]["spec"]["serviceAccountName"]
+        );
 
         let long_app = "a".repeat(53);
         let name = bootstrap_job_name(&long_app, &serde_json::json!({}));
