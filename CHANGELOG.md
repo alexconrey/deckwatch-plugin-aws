@@ -7,6 +7,21 @@ history.
 
 ## [Unreleased]
 
+### Fixed
+- **Secrets Manager `CreateSecret` failed in GovCloud with "You must provide a
+  ClientRequestToken value".** The AWS SDKs generate that idempotency token;
+  a caller that builds the HTTP request itself has to send one, so creating a
+  secret had never succeeded. The token is derived from the secret's name, so
+  a retried create is idempotent rather than a second version. No new plugin
+  IAM permission. (#59)
+
+### Changed
+- AWS Backup's `CreateBackupPlan` and `CreateBackupSelection` now carry the
+  `CreatorRequestId` the AWS SDKs would generate, so a create AWS carried out
+  but whose response was lost returns the existing plan or selection instead
+  of a duplicate. The selection body is built with `serde_json` too, so
+  selection names and ARNs are JSON-escaped. (#59)
+
 ## [0.8.1] - 2026-12-01
 
 ### Upgrade notes

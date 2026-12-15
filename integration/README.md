@@ -43,6 +43,10 @@ GovCloud regions:
 - **IAM permissions.** Every call is allowed, so these tests can't show that the
   documented [plugin IAM policy](../docs/configuration.md#plugin-iam-permissions)
   is complete.
+- **Required members the AWS SDKs would add.** moto accepted the `CreateSecret`
+  body that GovCloud rejected for having no `ClientRequestToken`. The host
+  tests on `create_secret_body` and the other request builders in `src/lib.rs`
+  are what cover those.
 - **`CreateBackupSelection`.** moto 5.2.6 returns HTTP 500 for it, and the AWS CLI
   gets the same error. The AWS Backup test therefore checks the plan and its tags,
   not the selection.

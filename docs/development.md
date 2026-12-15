@@ -50,8 +50,9 @@ ARNs (`aws_partition`, `sqs_queue_arn`, `rds_instance_arn`), endpoint resolution
 (`resolve_endpoint`), naming and tags (`prefixed_name`, `parse_resource_tags`),
 backup retention (`retention_action`), deprovisioning decisions
 (`final_snapshot_identifier`, `role_is_disposable`), secret write scoping
-(`writable_secret_arns`) and the bootstrap Job manifests. Put new logic in the
-same place.
+(`writable_secret_arns`), request bodies (`create_secret_body`,
+`create_backup_plan_body`, `idempotency_token`) and the bootstrap Job
+manifests. Put new logic in the same place.
 
 ## Building
 
@@ -73,7 +74,7 @@ why host test commands pass `--target <host triple>` explicitly.
 
 | Layer | Command | Covers |
 |---|---|---|
-| Unit | `make test` | Annotation parsing, naming and the name prefix, tag parsing and encoding, policy documents (including secret write scoping), ARNs and partitions, endpoint resolution, backup retention, deprovisioning decisions, bootstrap SQL and manifests |
+| Unit | `make test` | Annotation parsing, naming and the name prefix, tag parsing and encoding, policy documents (including secret write scoping), ARNs and partitions, endpoint resolution, request bodies and their idempotency tokens, backup retention, deprovisioning decisions, bootstrap SQL and manifests |
 | Known-answer | part of `make test` (`aws_sign::tests`) | SHA-256 and HMAC (RFC 4231) vectors, the AWS signing-key example, and a golden `Authorization` header. **The only tests that catch a signing regression**, because moto doesn't verify signatures. |
 | Integration | `make integration` | The built `plugin.wasm` in a stock extism host against moto, checked through the AWS SDK. See [integration/README.md](../integration/README.md). |
 
@@ -100,6 +101,13 @@ fails if the plugin tries to call real AWS.
   moto: the method, path, body member names and `Content-Type` should match what
   the AWS SDKs send. That comparison found the AWS Backup client's wrong method,
   body and content type.
+- **Members the SDKs fill in** and the real service insists on. Secrets Manager
+  rejects a `CreateSecret` without a `ClientRequestToken` — the SDKs generate
+  one, moto doesn't miss it, and GovCloud answered 400 for every secret the
+  plugin ever tried to create. Build such a body in a pure `lib.rs` function
+  (`create_secret_body`, `create_backup_plan_body`,
+  `create_backup_selection_body`, `idempotency_token`) and assert the
+  serialized bytes in a host test; a moto round-trip proves nothing here.
 
 **Mutation-check new tests:** break the fix on purpose and confirm the test fails.
 
