@@ -2044,10 +2044,15 @@ pub fn apply_inner_with_prefixes(
     }
 
     // ── S3 env vars ───────────────────────────────────────────────────────────
-    // Without AWS calls there's no existence check, so this is the name a new
-    // bucket would get. apply_with_aws replaces it with the resolved name.
+    // Without AWS calls there's no existence check, so RESOURCE_NAME_PREFIX is
+    // deliberately not applied here: provision() stamps the bucket it resolved
+    // to in `s3.deckwatch.io/bucket-name`, and prefixing that again would point
+    // the workload at a bucket the plugin decided not to use — the empty,
+    // double-prefixed bucket of #62. BUCKET_PREFIX still applies, because
+    // provision() stamps the bare name while it's set. apply_with_aws replaces
+    // this with the name it resolved against AWS.
     if let Some(ref s3) = cfg.s3 {
-        let (full_bucket, _) = s3_bucket_names(&s3.bucket_name, bucket_prefix, resource_prefix);
+        let (full_bucket, _) = s3_bucket_names(&s3.bucket_name, bucket_prefix, "");
         result
             .env_vars
             .push(EnvVarSpec::value("S3_BUCKET", &full_bucket));
@@ -5242,6 +5247,80 @@ mod tests {
         assert_eq!(s3_bucket_names("assets", "", ""), names("assets", "assets"));
     }
 
+    /// The pair `s3_bucket_names` hands `resolve_resource_name`, resolved with
+    /// an `exists` that answers like `s3::bucket_exists` would, and a record of
+    /// every bucket it was asked about.
+    fn resolve_bucket(
+        base: &str,
+        bucket_prefix: &str,
+        resource_prefix: &str,
+        exists: impl Fn(&str) -> Result<bool, String>,
+    ) -> (ResolvedName, Vec<String>) {
+        let (candidate, legacy) = s3_bucket_names(base, bucket_prefix, resource_prefix);
+        let mut probed = Vec::new();
+        let chosen = resolve_resource_name(&candidate, &legacy, |b| {
+            probed.push(b.to_string());
+            exists(b)
+        });
+        (chosen, probed)
+    }
+
+    /// #62: with RESOURCE_NAME_PREFIX set and BUCKET_PREFIX empty, an app whose
+    /// bucket predates the prefix keeps it — and the plugin has to probe for it
+    /// to find that out, including when the bucket has no tag set, which is
+    /// what production had. `s3::bucket_exists` maps GetBucketTagging's
+    /// `NoSuchTagSet` to "exists", so an untagged bucket is indistinguishable
+    /// here; what matters is that the probe is made at all.
+    #[test]
+    fn an_existing_bucket_is_probed_for_and_kept_under_the_prefix() {
+        let (chosen, probed) = resolve_bucket("atlas-artifacts", "", "acme-dw-", |b| {
+            // Only the unprefixed bucket exists; it carries no tags, which
+            // bucket_exists still reports as Ok(true).
+            Ok(b == "atlas-artifacts")
+        });
+        assert_eq!(chosen, resolved("atlas-artifacts", true));
+        assert_eq!(
+            probed,
+            ["acme-dw-atlas-artifacts", "atlas-artifacts"],
+            "both names are probed, candidate first"
+        );
+    }
+
+    /// The incident itself: when the probe can't answer — in production every
+    /// `GetBucketTagging` came back `403 SignatureDoesNotMatch`, because the
+    /// sub-resource query was signed without its `=` — the resolver falls back
+    /// to the candidate and the caller creates a second, double-prefixed
+    /// bucket beside the real one. The signing fix is in `aws_sign`; this pins
+    /// what a failed probe costs, so the cost stays visible.
+    #[test]
+    fn a_failed_probe_creates_the_double_prefixed_bucket() {
+        let (chosen, probed) = resolve_bucket("atlas-artifacts", "", "acme-dw-", |_| {
+            Err("S3 GetBucketTagging error 403 [SignatureDoesNotMatch]: ...".into())
+        });
+        assert_eq!(
+            chosen,
+            resolved("acme-dw-atlas-artifacts", false),
+            "this is the production incident"
+        );
+        assert_eq!(
+            probed.len(),
+            2,
+            "both probes were attempted and both failed"
+        );
+    }
+
+    /// While the deprecated BUCKET_PREFIX is set, both names are the prefixed
+    /// one on purpose (0.8.0 behaviour), so there is nothing to resolve and no
+    /// probe to make.
+    #[test]
+    fn bucket_prefix_names_the_bucket_without_any_probe() {
+        let (chosen, probed) = resolve_bucket("assets", "myorg-", "acme-dw-", |_| {
+            panic!("BUCKET_PREFIX leaves nothing to probe for")
+        });
+        assert_eq!(chosen, resolved("myorg-assets", false));
+        assert!(probed.is_empty());
+    }
+
     fn resolved(name: &str, kept_existing: bool) -> ResolvedName {
         ResolvedName {
             name: name.into(),
@@ -5365,18 +5444,38 @@ mod tests {
         );
     }
 
+    /// The credential-less fallback can't probe for a bucket, so it advertises
+    /// the bucket the annotation names — which is the one provision() resolved
+    /// to and stamped. Applying RESOURCE_NAME_PREFIX again here would point the
+    /// workload at the double-prefixed bucket of #62, on exactly the path that
+    /// runs when AWS is unreachable. BUCKET_PREFIX is still applied, because
+    /// provision() stamps the bare name while it's set.
     #[test]
-    fn apply_inner_names_buckets_with_the_resource_prefix_unless_bucket_prefix_is_set() {
-        let anns = [
-            ("s3.deckwatch.io/enabled", "true"),
-            ("s3.deckwatch.io/bucket-name", "assets"),
-        ];
-        let with = |bucket_prefix: &str, resource_prefix: &str| {
+    fn apply_inner_advertises_the_stamped_bucket_not_a_re_prefixed_one() {
+        let bucket_env = |bucket: &str, bucket_prefix: &str, resource_prefix: &str| {
+            let anns = [
+                ("s3.deckwatch.io/enabled", "true"),
+                ("s3.deckwatch.io/bucket-name", bucket),
+            ];
             let result = apply_inner_with_prefixes(&ctx(&anns), bucket_prefix, resource_prefix);
             find_env(&result, "S3_BUCKET").map(str::to_string)
         };
-        assert_eq!(with("", "acme-dw-").as_deref(), Some("acme-dw-assets"));
-        assert_eq!(with("myorg-", "acme-dw-").as_deref(), Some("myorg-assets"));
-        assert_eq!(with("", "").as_deref(), Some("assets"));
+        // A bucket kept under its old name stays that bucket.
+        assert_eq!(
+            bucket_env("atlas-artifacts", "", "acme-dw-").as_deref(),
+            Some("atlas-artifacts")
+        );
+        // A bucket provisioned under the prefix keeps its stamped name, and
+        // isn't prefixed twice.
+        assert_eq!(
+            bucket_env("acme-dw-assets", "", "acme-dw-").as_deref(),
+            Some("acme-dw-assets")
+        );
+        // BUCKET_PREFIX is still apply()'s to add.
+        assert_eq!(
+            bucket_env("assets", "myorg-", "acme-dw-").as_deref(),
+            Some("myorg-assets")
+        );
+        assert_eq!(bucket_env("assets", "", "").as_deref(), Some("assets"));
     }
 }

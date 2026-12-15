@@ -29,7 +29,9 @@ GovCloud regions:
   - `RESOURCE_NAME_PREFIX` names new queues, secrets and buckets, while
     `BUCKET_PREFIX` still wins for buckets while it's set.
   - Resources created before the prefix keep their names through refresh,
-    reconcile and removal.
+    reconcile and removal, including a bucket the plugin never created and
+    that has no tag set, and including the credential-less `apply()` fallback
+    (#62).
   - `RESOURCE_TAGS` plus the managed tags reach every resource type.
 - **AWS Backup:** a snapshot schedule creates a tagged backup plan.
 - **No-op reconciles:** reconciling an unchanged app makes no AWS writes, which
@@ -39,7 +41,11 @@ GovCloud regions:
 
 ## What moto doesn't check
 
-- **Signatures.** The known-answer tests in `src/aws_sign.rs` cover signing.
+- **Signatures.** moto accepts any signature, so a request real AWS rejects
+  with `403 SignatureDoesNotMatch` passes here — that's how #62 went unseen,
+  and why `prefix_set_later_keeps_an_untagged_bucket_the_plugin_never_created`
+  can't reproduce it. The known-answer tests in `src/aws_sign.rs` cover
+  signing, one of them against a signature botocore computed.
 - **IAM permissions.** Every call is allowed, so these tests can't show that the
   documented [plugin IAM policy](../docs/configuration.md#plugin-iam-permissions)
   is complete.

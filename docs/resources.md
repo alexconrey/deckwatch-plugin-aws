@@ -148,7 +148,7 @@ RDS instances are always created in the plugin's `AWS_REGION`.
 | Annotation | Default | Notes |
 |---|---|---|
 | `s3.deckwatch.io/enabled` | `false` | Opt in. |
-| `s3.deckwatch.io/bucket-name` | *(required)* | Name **without** the prefix; the plugin adds `RESOURCE_NAME_PREFIX` (or `BUCKET_PREFIX` while it's set). A name that already starts with `RESOURCE_NAME_PREFIX` isn't prefixed again. |
+| `s3.deckwatch.io/bucket-name` | *(required)* | Name **without** `BUCKET_PREFIX`, which `apply()` adds while it's set. Otherwise provisioning stamps the bucket it resolved to, and `apply()` resolves the name against AWS again: `RESOURCE_NAME_PREFIX` names a new bucket, an existing bucket keeps its name, and a name that already starts with the prefix isn't prefixed twice. If `apply()` has no credentials it can't resolve anything, so it reports this name as `S3_BUCKET` unchanged. |
 | `s3.deckwatch.io/region` | `us-east-1` | Bucket region. Set it explicitly in GovCloud. |
 | `s3.deckwatch.io/versioning` | `false` | |
 | `s3.deckwatch.io/public-access-block` | `true` | Blocks all public access. |

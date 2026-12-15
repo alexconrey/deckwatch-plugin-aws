@@ -70,6 +70,16 @@ fn unique(base: &str) -> &'static str {
 
 /// Load `plugin.wasm` with the config deckwatch would inject, pointed at moto.
 fn load_plugin(region: &str, extra: &[(&str, &str)]) -> Plugin {
+    load_plugin_with(region, extra, true)
+}
+
+/// `load_plugin` without static credentials, so `apply()` takes its
+/// credential-less fallback (`apply_inner`) and makes no AWS calls.
+fn load_plugin_without_credentials(region: &str, extra: &[(&str, &str)]) -> Plugin {
+    load_plugin_with(region, extra, false)
+}
+
+fn load_plugin_with(region: &str, extra: &[(&str, &str)], credentials: bool) -> Plugin {
     let wasm_path = std::env::var("PLUGIN_WASM").unwrap_or_else(|_| {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../dist/plugin.wasm").to_string()
     });
@@ -93,6 +103,7 @@ fn load_plugin(region: &str, extra: &[(&str, &str)]) -> Plugin {
         ("OIDC_PROVIDER_ARN", OIDC_PROVIDER_ARN),
     ]
     .iter()
+    .filter(|(k, _)| credentials || *k != "AWS_ACCESS_KEY_ID")
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     // Later entries win, so callers can override the defaults above.
@@ -1599,6 +1610,120 @@ async fn resource_name_prefix_names_new_buckets_and_bucket_prefix_still_wins() {
             .any(|w| w.contains("BUCKET_PREFIX is deprecated")),
         "warnings: {:?}",
         provisioned.warnings
+    );
+}
+
+/// #62, in the shape production had it: the bucket predates the plugin's
+/// tagging, so it has no tag set, and the plugin has never seen it. Setting
+/// RESOURCE_NAME_PREFIX must still leave it alone — a refresh, a reconcile and
+/// the credential-less fallback all name that bucket, and no double-prefixed
+/// bucket appears beside it.
+///
+/// What moto can't show: it accepts any signature, so the GetBucketTagging
+/// probe behind this always succeeds here. In GovCloud the probe was rejected
+/// with 403 before CloudTrail ever saw it, because the `?tagging` sub-resource
+/// was signed without its `=` (fixed in `aws_sign::canonical_query`, covered
+/// by `subresource_get_matches_botocore`).
+#[tokio::test]
+async fn prefix_set_later_keeps_an_untagged_bucket_the_plugin_never_created() {
+    let region = "us-gov-west-1";
+    let (ns, app) = ("untagged-it", unique("untagged"));
+    let bucket = format!("{app}-artifacts");
+    let prefix = format!("up{}-", run_id());
+    let doubled = format!("{prefix}{bucket}");
+    let s3 = s3_client(region).await;
+
+    // A bucket the plugin didn't create, with no tag set at all.
+    s3.create_bucket()
+        .bucket(&bucket)
+        .create_bucket_configuration(
+            aws_sdk_s3::types::CreateBucketConfiguration::builder()
+                .location_constraint(aws_sdk_s3::types::BucketLocationConstraint::from(region))
+                .build(),
+        )
+        .send()
+        .await
+        .expect("pre-create the legacy bucket");
+    assert!(
+        s3.get_bucket_tagging()
+            .bucket(&bucket)
+            .send()
+            .await
+            .is_err(),
+        "the legacy bucket must start with no tag set"
+    );
+
+    // Refresh (provision) under the prefix: the existing bucket is kept, and
+    // the name stamped for apply() is that bucket, not the prefixed one.
+    let mut plugin = load_plugin(region, &[("RESOURCE_NAME_PREFIX", prefix.as_str())]);
+    let provisioned = call_provision(&mut plugin, &s3_request(app, ns, &bucket, region));
+    assert!(provisioned.errors.is_empty(), "{:?}", provisioned.errors);
+    assert_eq!(provisioned.state.get("S3_BUCKET"), Some(&bucket));
+    assert!(
+        provisioned
+            .warnings
+            .iter()
+            .any(|w| w.contains("Kept the existing")),
+        "warnings: {:?}",
+        provisioned.warnings
+    );
+    assert_eq!(
+        provisioned
+            .deployment_annotations
+            .get("s3.deckwatch.io/bucket-name"),
+        Some(&bucket)
+    );
+
+    // Reconcile from those annotations: same bucket again.
+    let ctx = PluginContext {
+        namespace: ns.into(),
+        deployment_name: "api".into(),
+        annotations: provisioned.deployment_annotations.clone(),
+        ..Default::default()
+    };
+    let applied = call_apply(&mut plugin, &ctx);
+    assert!(applied.errors.is_empty(), "{:?}", applied.errors);
+    let bucket_env = |result: &PluginResult| {
+        result
+            .env_vars
+            .iter()
+            .find(|e| e.name == "S3_BUCKET")
+            .map(|e| e.value.clone())
+    };
+    assert_eq!(bucket_env(&applied).as_deref(), Some(bucket.as_str()));
+
+    // The fallback apply() takes when it has no credentials can't probe for
+    // anything, so it must advertise the stamped bucket rather than a name
+    // the plugin never resolved to.
+    let mut blind =
+        load_plugin_without_credentials(region, &[("RESOURCE_NAME_PREFIX", prefix.as_str())]);
+    let fallback = call_apply(&mut blind, &ctx);
+    assert_eq!(
+        bucket_env(&fallback).as_deref(),
+        Some(bucket.as_str()),
+        "the credential-less fallback advertised a different bucket"
+    );
+
+    // Nothing was created under the prefix, by any of those paths.
+    assert!(
+        s3.head_bucket().bucket(&doubled).send().await.is_err(),
+        "a double-prefixed bucket {doubled} was created"
+    );
+    // And the plugin is managing the bucket it kept: its tags are there now.
+    let tags = tag_map(
+        s3.get_bucket_tagging()
+            .bucket(&bucket)
+            .send()
+            .await
+            .expect("the kept bucket is tagged")
+            .tag_set()
+            .iter()
+            .map(|t| (t.key(), t.value())),
+    );
+    assert_eq!(
+        tags.get("deckwatch.io/managed-by").map(String::as_str),
+        Some("deckwatch-plugin-aws"),
+        "tags: {tags:?}"
     );
 }
 
