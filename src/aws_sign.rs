@@ -36,13 +36,41 @@ fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8>
     hmac_sha256(&k_service, "aws4_request")
 }
 
+/// The canonical query string SigV4 signs, from a request's query string.
+///
+/// Every parameter in the canonical request must be `name=value`, and a
+/// parameter with no value still needs its `=`. So the S3 sub-resource
+/// requests the plugin sends as `?tagging` have to be signed as `tagging=`,
+/// the way the AWS SDKs do; signing the bare `tagging` makes AWS compute a
+/// different signature and answer `403 SignatureDoesNotMatch` (#62).
+///
+/// Parameters are left in the order the caller passed them, which SigV4
+/// requires to be sorted by name: every caller passes one parameter.
+fn canonical_query(query: &str) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    query
+        .split('&')
+        .map(|p| {
+            if p.contains('=') {
+                p.to_string()
+            } else {
+                format!("{p}=")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Build the `Authorization` header value for an AWS Signature V4 request.
 ///
 /// - `method`        — HTTP method (e.g. `"PUT"`)
 /// - `host`          — the service hostname (e.g. `"s3.us-east-1.amazonaws.com"`)
 /// - `path`          — URI path (e.g. `"/my-bucket"`)
-/// - `query`         — canonical query string (e.g. `"versioning"`, empty for POST body requests)
+/// - `query`         — the request's query string (e.g. `"versioning"`, empty for POST
+///   body requests), canonicalized here by [`canonical_query`]
 /// - `body`          — request body (XML, URL-encoded, or empty)
 /// - `datetime`      — `YYYYMMDDTHHmmSSZ` — must match `X-Amz-Date` header
 /// - `region` / `service` — e.g. `"us-east-1"` / `"s3"`
@@ -94,8 +122,10 @@ pub fn authorization_header(
         canonical_headers.push_str(&format!("x-amz-security-token:{tok}\n"));
     }
 
-    let canonical_request =
-        format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let canonical_request = format!(
+        "{method}\n{path}\n{}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
+        canonical_query(query)
+    );
 
     // ── String to sign ────────────────────────────────────────────────────────
     let credential_scope = format!("{date}/{region}/{service}/aws4_request");
@@ -216,9 +246,62 @@ mod tests {
         );
     }
 
+    // A valueless query parameter is signed as `name=`; the bare name AWS
+    // rejects with 403 SignatureDoesNotMatch (#62). One with a value, and an
+    // empty query, are passed through unchanged.
+    #[test]
+    fn canonical_query_gives_every_parameter_a_value() {
+        assert_eq!(canonical_query("tagging"), "tagging=");
+        assert_eq!(canonical_query("publicAccessBlock"), "publicAccessBlock=");
+        assert_eq!(canonical_query("tagging="), "tagging=");
+        assert_eq!(canonical_query("MaxResults=100"), "MaxResults=100");
+        assert_eq!(
+            canonical_query("MaxResults=100&tagging"),
+            "MaxResults=100&tagging="
+        );
+        assert_eq!(canonical_query(""), "");
+    }
+
+    // Cross-check against botocore (aws-cli 2.43.3), which signed exactly this
+    // GetBucketTagging request: `aws s3api get-bucket-tagging --bucket
+    // acme-atlas-artifacts --endpoint-url http://127.0.0.1:9 --debug` with
+    // these credentials logs CanonicalRequest `GET /acme-atlas-artifacts
+    // tagging= …` and this signature. It is an outside implementation's
+    // answer, not a value captured from this code, so it pins the `=` that
+    // #62 turned on rather than whatever this code happens to produce.
+    #[test]
+    fn subresource_get_matches_botocore() {
+        let (auth, _) = authorization_header(
+            "GET",
+            "127.0.0.1:9",
+            "/acme-atlas-artifacts",
+            "tagging",
+            "",
+            "20261215T210949Z",
+            "us-gov-west-1",
+            "s3",
+            "AKIDEXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            None,
+            None,
+        );
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 \
+             Credential=AKIDEXAMPLE/20261215/us-gov-west-1/s3/aws4_request, \
+             SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+             Signature=4e96d5948094b22ad432f927d9c970db027531754432d4c9233ad4906e54c615"
+        );
+    }
+
     // End-to-end golden value for a GovCloud S3 PutBucketVersioning request.
     // Captured with hmac 0.12 / sha2 0.10; any dependency upgrade must
     // reproduce it byte for byte.
+    //
+    // The value changed once, in the #62 fix: the request now signs
+    // `versioning=` instead of the bare `versioning`, so the string being
+    // signed is a different one. The crypto is unchanged — re-derive it by
+    // hand before ever touching it again.
     #[test]
     fn authorization_header_is_stable() {
         let (auth, payload_hash) = authorization_header(
@@ -244,5 +327,5 @@ mod tests {
     const GOLDEN_AUTH: &str = "AWS4-HMAC-SHA256 \
         Credential=AKIDEXAMPLE/20261124/us-gov-west-1/s3/aws4_request, \
         SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, \
-        Signature=75d00342afa54abf4f7488f7b5685f01dfb30c63de875c3a83644a134e4def79";
+        Signature=40e6cd0e9fc24334caa01a8180449e561b40dbaf2a0d30e6d2e2f838e90fe38c";
 }

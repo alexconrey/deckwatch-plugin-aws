@@ -7,6 +7,43 @@ history.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **Check for empty, double-prefixed S3 buckets** on any environment where
+  `RESOURCE_NAME_PREFIX` was set after its buckets existed — a bucket named
+  `<prefix><prefix-less name>` beside the real one. They are empty and
+  unreferenced; this release stops them being created, but doesn't remove
+  them. Removing one is a manual `aws s3 rb`, after confirming it holds no
+  objects.
+- **Buckets the plugin manages get their settings and tags on the next
+  reconcile.** Public access block, versioning, lifecycle and tags are all
+  written through the sub-resource requests that were being rejected, so a
+  bucket may pick up all four at once the first time 0.8.3 reconciles it.
+  No new plugin IAM permission: the actions were already in the documented
+  policy, they just never reached AWS.
+
+### Fixed
+- **Every S3 bucket sub-resource request was rejected by AWS with
+  `403 SignatureDoesNotMatch`.** SigV4 requires a query parameter with no
+  value to be signed as `name=`, and the plugin signed the bare `name`, so
+  `?tagging`, `?versioning`, `?publicAccessBlock` and `?lifecycle` — every S3
+  `Get*` and `Put*` the plugin makes apart from `CreateBucket` — never
+  authenticated. moto doesn't verify signatures, so no test saw it, and AWS
+  doesn't log an unauthenticated request to CloudTrail, so nothing saw it in
+  production either. Consequences: bucket tags, public access block,
+  versioning and lifecycle were never applied; `CreateBucket` ran on every
+  reconcile because the tag read could never confirm the bucket existed; and
+  `bucket_exists` always failed, which is what made setting
+  `RESOURCE_NAME_PREFIX` create a new, double-prefixed bucket beside an
+  existing one instead of keeping it — the 0.8.1 guarantee that existing
+  buckets keep their names now holds for S3. (#62)
+- **The credential-less `apply()` fallback no longer re-applies
+  `RESOURCE_NAME_PREFIX` to the bucket name.** `provision()` stamps the bucket
+  it resolved to, so prefixing it again advertised `S3_BUCKET` as a bucket the
+  plugin had decided not to use — on the one path that can't check. The
+  fallback now advertises the stamped bucket. `BUCKET_PREFIX` is unchanged:
+  `apply()` still adds it, because `provision()` stamps the bare name while
+  it's set. (#62)
+
 ## [0.8.2] - 2026-12-15
 
 ### Fixed
