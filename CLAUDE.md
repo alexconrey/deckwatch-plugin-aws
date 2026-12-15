@@ -95,6 +95,14 @@ helpers. The API clients are `iam.rs`, `rds.rs`, `s3.rs`, `sqs.rs`,
     must never turn into a skipped write or a lost tag. The
     `reconcile_without_changes_makes_no_aws_writes` integration test enforces
     this for new write paths.
+16. **Sign every query parameter as `name=value`, with the `=` even when the
+    value is empty.** The S3 sub-resource requests (`?tagging`,
+    `?versioning`, `?publicAccessBlock`, `?lifecycle`) are signed as
+    `tagging=`; `aws_sign::canonical_query` adds the `=`. Signing the bare
+    name makes AWS answer `403 SignatureDoesNotMatch`, which moto can't see
+    and CloudTrail doesn't log, so the plugin's S3 reads and writes failed
+    silently for three releases (#62). Cross-check a new request shape
+    against `aws <service> <op> --debug`, which logs the CanonicalRequest.
 
 ## Testing
 
