@@ -1112,6 +1112,114 @@ fn backup_plan_id(list_backup_plans_json: &str, plan_name: &str) -> Option<Strin
         .map(str::to_string)
 }
 
+// ── AWS request bodies ────────────────────────────────────────────────────────
+
+/// A deterministic idempotency token for a create call, in UUID form.
+///
+/// The AWS SDKs generate these tokens themselves (`ClientRequestToken`,
+/// `CreatorRequestId`), so code that builds the HTTP request by hand has to
+/// supply its own. Secrets Manager rejects a raw `CreateSecret` without one:
+/// *"You must provide a ClientRequestToken value. We recommend a UUID-type
+/// value."*
+///
+/// The token is derived from the operation and the resource name rather than
+/// generated randomly: wasm32 has no `getrandom` and the plugin has no clock
+/// of its own, and a stable token is what makes a retry idempotent — a
+/// create that AWS carried out but whose response was lost is recognised on
+/// the next attempt instead of creating a duplicate. Every create that sends
+/// a token is already guarded by an existence check (`DescribeSecret`,
+/// `ListBackupPlans`), so the token never has to tell two deliberate creates
+/// of the same name apart.
+///
+/// 36 characters, which fits Secrets Manager's 32–64 and AWS Backup's 1–50,
+/// and uses only Backup's alphanumeric-plus-`-_.` character set.
+#[cfg(any(target_arch = "wasm32", test))]
+fn idempotency_token(operation: &str, resource: &str) -> String {
+    use md5::{Digest, Md5};
+    let digest = Md5::digest(format!("deckwatch-plugin-aws:{operation}:{resource}").as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32],
+    )
+}
+
+/// Body of the Secrets Manager `CreateSecret` call.
+///
+/// Built with serde so names and descriptions are JSON-escaped. `Tags` is
+/// left out when there are none. The secret is created empty — no
+/// `SecretString` — so the application or an operator sets the first value.
+#[cfg(any(target_arch = "wasm32", test))]
+fn create_secret_body(secret_name: &str, description: &str, tags: &[(String, String)]) -> String {
+    let mut request = json!({
+        "Name": secret_name,
+        "Description": description,
+        "ClientRequestToken": idempotency_token("CreateSecret", secret_name),
+    });
+    if !tags.is_empty() {
+        request["Tags"] = json_tag_list(tags);
+    }
+    request.to_string()
+}
+
+/// Body of the AWS Backup `CreateBackupPlan` call (`PUT /backup/plans/`).
+///
+/// `CreatorRequestId` is optional for Backup, but `CreateBackupPlan` returns
+/// a new plan ID on every call, so a create that AWS completed and that the
+/// plugin retried would leave a second plan behind. With a token, AWS returns
+/// the existing plan instead.
+#[cfg(any(target_arch = "wasm32", test))]
+fn create_backup_plan_body(
+    plan_name: &str,
+    schedule: &str,
+    retention_days: i64,
+    tags: &[(String, String)],
+) -> String {
+    let plan_tags: serde_json::Map<String, serde_json::Value> = tags
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    json!({
+        "BackupPlan": {
+            "BackupPlanName": plan_name,
+            "Rules": [{
+                "RuleName": "scheduled-snapshot",
+                "TargetBackupVaultName": "Default",
+                "ScheduleExpression": schedule,
+                "Lifecycle": { "DeleteAfterDays": retention_days },
+            }],
+        },
+        "BackupPlanTags": plan_tags,
+        "CreatorRequestId": idempotency_token("CreateBackupPlan", plan_name),
+    })
+    .to_string()
+}
+
+/// Body of the AWS Backup `CreateBackupSelection` call
+/// (`PUT /backup/plans/<plan-id>/selections/`).
+///
+/// Built with serde so the selection name and ARNs are JSON-escaped.
+#[cfg(any(target_arch = "wasm32", test))]
+fn create_backup_selection_body(
+    selection_name: &str,
+    backup_role_arn: &str,
+    resource_arn: &str,
+) -> String {
+    json!({
+        "BackupSelection": {
+            "SelectionName": selection_name,
+            "IamRoleArn": backup_role_arn,
+            "Resources": [resource_arn],
+        },
+        "CreatorRequestId": idempotency_token("CreateBackupSelection", selection_name),
+    })
+    .to_string()
+}
+
 /// Deployment annotations `provision()` stamps for an SQS queue so `apply()`
 /// keeps the queue and its `deckwatch-sqs-access` policy reconciled.
 ///
@@ -3855,6 +3963,123 @@ mod tests {
         assert_eq!(
             backup_plan_id(r#"{"BackupPlansList":[]}"#, "mydb-backup"),
             None
+        );
+    }
+
+    // ── AWS request bodies ────────────────────────────────────────────────────
+    //
+    // moto accepts a request the real service rejects, so these assert on the
+    // bytes the plugin sends rather than on the resulting resource. That's the
+    // only coverage for a required member nobody misses until GovCloud answers
+    // 400 — the API modules are wasm32-only, so no test inside them ever runs.
+
+    // GovCloud answered CreateSecret with "You must provide a
+    // ClientRequestToken value", so the body must carry one. 32–64 characters,
+    // UUID-type by recommendation.
+    #[test]
+    fn create_secret_body_carries_a_client_request_token() {
+        let body = create_secret_body(
+            "production/my-app",
+            "deckwatch-managed secret",
+            &[("deckwatch.io/application".to_string(), "my-app".to_string())],
+        );
+        assert_eq!(
+            body,
+            r#"{"ClientRequestToken":"2c44f16d-27c5-029e-b769-e08a9162c67d","Description":"deckwatch-managed secret","Name":"production/my-app","Tags":[{"Key":"deckwatch.io/application","Value":"my-app"}]}"#
+        );
+
+        // Without tags the Tags member is left out, and the token is the same.
+        assert_eq!(
+            create_secret_body("production/my-app", "deckwatch-managed secret", &[]),
+            r#"{"ClientRequestToken":"2c44f16d-27c5-029e-b769-e08a9162c67d","Description":"deckwatch-managed secret","Name":"production/my-app"}"#
+        );
+    }
+
+    // The token is derived, not random, so a retried create is idempotent.
+    // Distinct secrets and distinct operations still get distinct tokens.
+    #[test]
+    fn idempotency_token_is_stable_and_unique_per_resource() {
+        let token = idempotency_token("CreateSecret", "production/my-app");
+        assert_eq!(token, "2c44f16d-27c5-029e-b769-e08a9162c67d");
+        assert_eq!(
+            token,
+            idempotency_token("CreateSecret", "production/my-app")
+        );
+        assert_eq!(
+            idempotency_token("CreateSecret", "acme-dw-production/my-app"),
+            "bbecce03-c107-bac8-7edc-e0348e2ad9f3"
+        );
+        assert_ne!(
+            token,
+            idempotency_token("CreateBackupPlan", "production/my-app")
+        );
+
+        // Secrets Manager: 32–64 characters. AWS Backup: 1–50, alphanumeric
+        // or '-_.'.
+        assert_eq!(token.len(), 36);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+        // UUID form, 8-4-4-4-12.
+        let groups: Vec<usize> = token.split('-').map(str::len).collect();
+        assert_eq!(groups, vec![8, 4, 4, 4, 12]);
+    }
+
+    // CreateBackupPlan hands back a new plan ID on every call, so the create
+    // carries a CreatorRequestId as the AWS SDKs' would.
+    #[test]
+    fn create_backup_plan_body_matches_the_rest_json_shape() {
+        let body = create_backup_plan_body(
+            "my-app-db-backup",
+            "cron(0 3 * * ? *)",
+            14,
+            &[(
+                "deckwatch.io/namespace".to_string(),
+                "production".to_string(),
+            )],
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({
+                "BackupPlan": {
+                    "BackupPlanName": "my-app-db-backup",
+                    "Rules": [{
+                        "RuleName": "scheduled-snapshot",
+                        "TargetBackupVaultName": "Default",
+                        "ScheduleExpression": "cron(0 3 * * ? *)",
+                        "Lifecycle": { "DeleteAfterDays": 14 },
+                    }],
+                },
+                "BackupPlanTags": { "deckwatch.io/namespace": "production" },
+                "CreatorRequestId": "7ff6bcdf-cb59-296d-4bea-90043ef9911c",
+            })
+        );
+    }
+
+    // The selection body used to be built with format!, which a quote in a
+    // name or ARN would have turned into malformed JSON.
+    #[test]
+    fn create_backup_selection_body_is_escaped_and_carries_a_token() {
+        let body = create_backup_selection_body(
+            "my-app-db-selection",
+            "arn:aws-us-gov:iam::123456789012:role/backup",
+            "arn:aws-us-gov:rds:us-gov-west-1:123456789012:db:my-app-db",
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({
+                "BackupSelection": {
+                    "SelectionName": "my-app-db-selection",
+                    "IamRoleArn": "arn:aws-us-gov:iam::123456789012:role/backup",
+                    "Resources": ["arn:aws-us-gov:rds:us-gov-west-1:123456789012:db:my-app-db"],
+                },
+                "CreatorRequestId": "9c505dde-7def-70d1-8d43-61bbdd218feb",
+            })
+        );
+        let quoted =
+            create_backup_selection_body("a\"b", "arn:aws:iam::1:role/r", "arn:aws:rds:::db");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&quoted).unwrap()["BackupSelection"]
+                ["SelectionName"],
+            json!("a\"b")
         );
     }
 

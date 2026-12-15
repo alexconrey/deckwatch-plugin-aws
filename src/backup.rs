@@ -21,6 +21,9 @@
 //! The plan and selection are named deterministically from the RDS identifier.
 //! Calling `configure_backup` multiple times is safe — existing plans are left
 //! in place; new ones are only created when the list call returns nothing.
+//! Both creates also carry a `CreatorRequestId` (`crate::idempotency_token`),
+//! which the AWS SDKs would generate, so a create AWS completed but whose
+//! response was lost returns the same plan or selection instead of a second one.
 
 use extism_pdk::*;
 
@@ -68,23 +71,8 @@ pub fn configure_backup(
             // `PUT /backup/plans/` with a "BackupPlan" member and
             // Content-Type application/json. (It was previously sent as POST,
             // with "BackupPlanData" and the JSON-RPC content type.)
-            let plan_tags: serde_json::Map<String, serde_json::Value> = tags
-                .iter()
-                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                .collect();
-            let plan_body = serde_json::json!({
-                "BackupPlan": {
-                    "BackupPlanName": plan_name,
-                    "Rules": [{
-                        "RuleName": "scheduled-snapshot",
-                        "TargetBackupVaultName": "Default",
-                        "ScheduleExpression": schedule,
-                        "Lifecycle": { "DeleteAfterDays": retention },
-                    }],
-                },
-                "BackupPlanTags": plan_tags,
-            })
-            .to_string();
+            // The body is built in lib.rs so host tests can assert on it.
+            let plan_body = crate::create_backup_plan_body(&plan_name, schedule, retention, tags);
             let resp = backup_put(region, "/backup/plans/", &plan_body, creds)?;
             crate::json_str_field(&resp, "BackupPlanId").ok_or_else(|| {
                 format!("configure_backup: could not parse BackupPlanId from response: {resp}")
@@ -95,9 +83,8 @@ pub fn configure_backup(
     // ── 2. CreateBackupSelection (409 = already exists, safe to ignore) ───────
     let rds_arn = crate::rds_instance_arn(region, &account_id, rds_identifier);
     let selection_name = format!("{rds_identifier}-selection");
-    let selection_body = format!(
-        r#"{{"BackupSelection":{{"SelectionName":"{selection_name}","IamRoleArn":"{backup_role_arn}","Resources":["{rds_arn}"]}}}}"#
-    );
+    let selection_body =
+        crate::create_backup_selection_body(&selection_name, backup_role_arn, &rds_arn);
 
     let selection_path = format!("/backup/plans/{plan_id}/selections/");
     backup_put(region, &selection_path, &selection_body, creds)?;

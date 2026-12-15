@@ -12,6 +12,11 @@
 //! stores no value on creation — it is an empty container that the application
 //! (or an operator) populates. Applications read the value via the IAM policy
 //! granted by `iam::attach_secretsmanager_policy`.
+//!
+//! `CreateSecret` also carries a `ClientRequestToken`
+//! (`crate::idempotency_token`). The AWS SDKs generate one; a caller that
+//! sends raw HTTP must supply it, or Secrets Manager answers
+//! `InvalidRequestException: You must provide a ClientRequestToken value`.
 
 use extism_pdk::*;
 
@@ -102,12 +107,10 @@ fn create_secret(
     tags: &[(String, String)],
     creds: &AwsCredentials,
 ) -> Result<String, String> {
-    // Built with serde so names and descriptions are JSON-escaped.
-    let mut request = serde_json::json!({ "Name": secret_name, "Description": description });
-    if !tags.is_empty() {
-        request["Tags"] = crate::json_tag_list(tags);
-    }
-    let body = request.to_string();
+    // The body, including the ClientRequestToken Secrets Manager requires of
+    // callers that don't use an AWS SDK, is built in lib.rs so host tests can
+    // assert on it.
+    let body = crate::create_secret_body(secret_name, description, tags);
     let json = sm_call("secretsmanager.CreateSecret", &body, creds)?;
 
     crate::json_str_field(&json, "ARN").ok_or_else(|| {
