@@ -305,9 +305,30 @@ unprefixed name and keeps using it, and provisioning reports that. Only new
 resources get the prefix. Some caveats:
 
 - **The plugin must be able to read the old resources** (`sqs:GetQueueUrl`,
-  `secretsmanager:DescribeSecret`, `s3:GetBucketTagging`). Otherwise it can't
-  find them, and creates prefixed replacements instead. Before scoping a
+  `secretsmanager:DescribeSecret`, `s3:GetBucketTagging`). Before scoping a
   statement to `<prefix>*`, add the existing resources to it explicitly.
+  What the plugin does when a lookup *fails* rather than answering depends on
+  which of the two lookups failed, because only one of them can create a
+  duplicate:
+
+  | Prefixed name | Unprefixed name | Result |
+  |---|---|---|
+  | exists | *(not looked up)* | the prefixed resource is used |
+  | does not exist | exists | the unprefixed resource is kept |
+  | does not exist | does not exist | a new, prefixed resource is created |
+  | does not exist | lookup failed | the prefixed name is used, with a warning — this is the scoped-role case above |
+  | lookup failed | exists | the unprefixed resource is kept |
+  | lookup failed | does not exist | a new, prefixed resource is created |
+  | lookup failed | lookup failed | **the unprefixed name is kept, with a warning, and the prefix is not applied** |
+
+  The last row is the important one: when nothing could be established about
+  either name, the plugin will not create a differently named resource beside
+  one that may be in use. It keeps reconciling under the name already in use
+  and warns until the lookups work again. Fix the plugin's access (or whatever
+  made the lookups fail) and reconcile; nothing adopts the prefix in the
+  meantime. Credentials that can read `<prefix>*` but not the unprefixed names
+  — the scoping this section recommends — are the fourth row, not the last,
+  and still adopt the prefix.
 - **A secret kept under its old name stays readable** by the application, but
   `PutSecretValue` is only granted on secrets under the prefix.
 - **Switching from one prefix to another isn't supported.** Existing resources

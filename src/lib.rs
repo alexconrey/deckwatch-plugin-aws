@@ -274,6 +274,39 @@ struct ResolvedName {
     /// An existing, unprefixed resource was kept instead of creating a
     /// prefixed one.
     kept_existing: bool,
+    /// Set when a probe couldn't answer, so the name was chosen on incomplete
+    /// information. Every caller surfaces it: provisioning as a warning,
+    /// `apply()` as a log line.
+    warning: Option<String>,
+}
+
+/// What one existence probe established about a name.
+///
+/// The three `*_exists` clients (`s3::bucket_exists`, `sqs::queue_exists`,
+/// `secretsmanager::secret_exists`) already carry this distinction in their
+/// `Result<bool, String>`: each maps *only* its service's definitive
+/// not-found answer — `NoSuchBucket`, `NonExistentQueue`/`QueueDoesNotExist`,
+/// `ResourceNotFoundException` — to `Ok(false)`, and leaves everything else
+/// (`AccessDenied`, a redirect, a transport or signing failure) as `Err`.
+/// Flattening that with `unwrap_or(false)` is what made a broken probe
+/// indistinguishable from an empty account in #62, so keep the two apart.
+#[cfg(any(target_arch = "wasm32", test))]
+enum Existence {
+    /// The resource is there.
+    Present,
+    /// The service answered, definitively, that nothing has this name.
+    Absent,
+    /// Nothing was established; the string is the failure.
+    Indeterminate(String),
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn probe_existence(exists: &mut impl FnMut(&str) -> Result<bool, String>, name: &str) -> Existence {
+    match exists(name) {
+        Ok(true) => Existence::Present,
+        Ok(false) => Existence::Absent,
+        Err(e) => Existence::Indeterminate(e),
+    }
 }
 
 /// Which name a queue, secret or bucket uses when `RESOURCE_NAME_PREFIX`
@@ -283,22 +316,99 @@ struct ResolvedName {
 ///   the prefix was set);
 /// - otherwise the `candidate`, which the caller then creates.
 ///
-/// `exists` is only called when the names differ, candidate first. A failed
-/// check counts as "doesn't exist", which is what 0.8.0 assumed: S3 answers
-/// 403 for other accounts' buckets, and a plugin role scoped to `<prefix>*`
-/// can't look up unprefixed names.
+/// `exists` is only called when the names differ, candidate first, and the
+/// legacy name only when the candidate isn't already there: at most two
+/// probes, never more.
+///
+/// # When a probe can't answer
+///
+/// The two probes have very different consequences, so they're handled
+/// differently (#62: both came back `403 SignatureDoesNotMatch`, both were
+/// read as "doesn't exist", and the caller created `<prefix><live name>`
+/// beside four buckets in use):
+///
+/// - A wrong answer on the **candidate** is cheap. The caller's create is
+///   idempotent for resources we own (`CreateBucket` →
+///   `BucketAlreadyOwnedByYou`, `CreateSecret` → `ResourceExists`,
+///   `CreateQueue` → the same queue), so an indeterminate candidate just
+///   means "not confirmed", exactly as before.
+/// - A wrong answer on the **legacy** name creates a *differently named*
+///   duplicate next to a resource that may be live, which nothing undoes.
+///   So the legacy name is only ruled out when the service says so.
+///
+/// That leaves the candidate probe as the discriminator, which is what keeps
+/// a prefix-scoped plugin role working:
+///
+/// | candidate | legacy | name | why |
+/// |---|---|---|---|
+/// | present | *(not probed)* | candidate | unchanged |
+/// | absent | present | legacy | unchanged — the 0.8.1 guarantee |
+/// | absent | absent | candidate | unchanged — a brand-new resource gets the prefix |
+/// | absent | indeterminate | candidate, with a warning | the probe answered for `<prefix>…` and not for the bare name, which is what a role scoped to `<prefix>*` looks like; adopt the prefix, but say so |
+/// | indeterminate | present | legacy | a resource we can see beats one we can't |
+/// | indeterminate | absent | candidate | nothing can be duplicated: the legacy name is free |
+/// | indeterminate | indeterminate | legacy, with a warning | #62. Nothing was established, so don't act on it |
+///
+/// The last row keeps the name the resource already had rather than failing
+/// the reconcile: `apply()` runs on every deployment update, so erroring out
+/// would block rollouts on a transient S3 failure, and every write that
+/// follows is idempotent and reports its own errors. What it must not do is
+/// quietly create a second resource under a new name. `kept_existing` stays
+/// `false` there — we don't know that anything was kept.
 #[cfg(any(target_arch = "wasm32", test))]
 fn resolve_resource_name(
     candidate: &str,
     legacy: &str,
     mut exists: impl FnMut(&str) -> Result<bool, String>,
 ) -> ResolvedName {
-    let keep_legacy = candidate != legacy
-        && !exists(candidate).unwrap_or(false)
-        && exists(legacy).unwrap_or(false);
-    ResolvedName {
-        name: if keep_legacy { legacy } else { candidate }.to_string(),
-        kept_existing: keep_legacy,
+    let chose = |name: &str, kept_existing, warning| ResolvedName {
+        name: name.to_string(),
+        kept_existing,
+        warning,
+    };
+    // Nothing to resolve: one name, or no legacy name to resolve against. An
+    // empty `legacy` can't name a resource, and must never be chosen as one.
+    if candidate == legacy || legacy.is_empty() {
+        return chose(candidate, false, None);
+    }
+    let candidate_state = probe_existence(&mut exists, candidate);
+    if matches!(candidate_state, Existence::Present) {
+        return chose(candidate, false, None);
+    }
+    match (candidate_state, probe_existence(&mut exists, legacy)) {
+        (_, Existence::Present) => chose(legacy, true, None),
+        (_, Existence::Absent) => chose(candidate, false, None),
+        (Existence::Absent, Existence::Indeterminate(why)) => chose(
+            candidate,
+            false,
+            Some(format!(
+                "Could not check whether '{legacy}' exists ({why}), but '{candidate}' \
+                 definitively does not, so RESOURCE_NAME_PREFIX was applied and '{candidate}' \
+                 is used. This is expected when the plugin's role is scoped to the prefix. \
+                 If '{legacy}' does exist, grant the plugin read access to it and reconcile \
+                 again before the two diverge."
+            )),
+        ),
+        // Both probes failed, so nothing is known about either name: #62.
+        (_, Existence::Indeterminate(why)) => chose(
+            legacy,
+            false,
+            Some(format!(
+                "Could not check whether '{candidate}' or '{legacy}' exists ({why}), so \
+                 '{legacy}' is used — the name in use before RESOURCE_NAME_PREFIX — rather \
+                 than create a second resource beside one that may be live. \
+                 RESOURCE_NAME_PREFIX is not applied until the check succeeds."
+            )),
+        ),
+    }
+}
+
+/// Surface a [`ResolvedName::warning`] on the reconcile path, which has no
+/// provisioning result to collect warnings in.
+#[cfg(target_arch = "wasm32")]
+fn log_name_warning(resolved: &ResolvedName) {
+    if let Some(ref warning) = resolved.warning {
+        log!(LogLevel::Warn, "deckwatch-plugin-aws: {warning}");
     }
 }
 
@@ -2195,10 +2305,11 @@ fn apply_with_aws(
     let s3_bucket = if let Some(ref s3_cfg) = cfg.s3 {
         let (candidate, legacy) =
             s3_bucket_names(&s3_cfg.bucket_name, bucket_prefix, resource_prefix);
-        let full_bucket = resolve_resource_name(&candidate, &legacy, |b| {
+        let resolved_bucket = resolve_resource_name(&candidate, &legacy, |b| {
             s3::bucket_exists(b, &s3_cfg.region, creds)
-        })
-        .name;
+        });
+        log_name_warning(&resolved_bucket);
+        let full_bucket = resolved_bucket.name;
         match s3::ensure_bucket(s3_cfg, &full_bucket, &tags, creds) {
             Ok(()) => {
                 if let Err(e) =
@@ -2230,6 +2341,7 @@ fn apply_with_aws(
         let resolved = resolve_resource_name(&sqs_cfg.queue_name, &legacy, |q| {
             sqs::queue_exists(q, sqs_cfg.fifo, creds)
         });
+        log_name_warning(&resolved);
         let resolved_cfg = SqsConfig {
             queue_name: resolved.name,
             fifo: sqs_cfg.fifo,
@@ -2285,10 +2397,11 @@ fn apply_with_aws(
                 .as_ref()
                 .map(|s| s.secret_name.clone())
                 .unwrap_or_default();
-            secret_name = resolve_resource_name(&sm_cfg.secret_name, &legacy, |s| {
+            let resolved_secret = resolve_resource_name(&sm_cfg.secret_name, &legacy, |s| {
                 secretsmanager::secret_exists(s, creds)
-            })
-            .name;
+            });
+            log_name_warning(&resolved_secret);
+            secret_name = resolved_secret.name;
             match secretsmanager::ensure_secret(&secret_name, &desc, &tags, creds) {
                 Ok(arn) => {
                     all_arns.push(arn.clone());
@@ -2978,6 +3091,9 @@ pub fn provision(
             let resolved = resolve_resource_name(&candidate, &legacy, |b| {
                 s3::bucket_exists(b, &region, &creds)
             });
+            if let Some(ref warning) = resolved.warning {
+                result.warnings.push(warning.clone());
+            }
             if resolved.kept_existing {
                 result
                     .warnings
@@ -3056,6 +3172,9 @@ pub fn provision(
             let resolved = resolve_resource_name(&candidate, &base_name, |q| {
                 sqs::queue_exists(q, fifo, &creds)
             });
+            if let Some(ref warning) = resolved.warning {
+                result.warnings.push(warning.clone());
+            }
             if resolved.kept_existing {
                 result
                     .warnings
@@ -3126,6 +3245,9 @@ pub fn provision(
             let resolved = resolve_resource_name(&candidate, &base_name, |s| {
                 secretsmanager::secret_exists(s, &creds)
             });
+            if let Some(ref warning) = resolved.warning {
+                result.warnings.push(warning.clone());
+            }
             if resolved.kept_existing {
                 result
                     .warnings
@@ -5286,22 +5408,29 @@ mod tests {
         );
     }
 
-    /// The incident itself: when the probe can't answer — in production every
-    /// `GetBucketTagging` came back `403 SignatureDoesNotMatch`, because the
-    /// sub-resource query was signed without its `=` — the resolver falls back
-    /// to the candidate and the caller creates a second, double-prefixed
-    /// bucket beside the real one. The signing fix is in `aws_sign`; this pins
-    /// what a failed probe costs, so the cost stays visible.
+    /// The incident itself, now defused: when neither probe can answer — in
+    /// production every `GetBucketTagging` came back `403
+    /// SignatureDoesNotMatch`, because the sub-resource query was signed
+    /// without its `=` — the resolver no longer falls back to the candidate.
+    /// Creating `<prefix><live bucket>` beside four buckets in use is what
+    /// #62 did with exactly this input; the plugin now keeps the name the
+    /// bucket already had and says why.
     #[test]
-    fn a_failed_probe_creates_the_double_prefixed_bucket() {
+    fn a_failed_probe_no_longer_creates_the_double_prefixed_bucket() {
         let (chosen, probed) = resolve_bucket("atlas-artifacts", "", "acme-dw-", |_| {
             Err("S3 GetBucketTagging error 403 [SignatureDoesNotMatch]: ...".into())
         });
         assert_eq!(
-            chosen,
-            resolved("acme-dw-atlas-artifacts", false),
-            "this is the production incident"
+            chosen.name, "atlas-artifacts",
+            "the double-prefixed bucket of #62 must not be named"
         );
+        assert!(
+            !chosen.kept_existing,
+            "nothing was established, so nothing is claimed to have been kept"
+        );
+        let warning = chosen.warning.expect("an unanswerable probe is surfaced");
+        assert!(warning.contains("acme-dw-atlas-artifacts"), "{warning}");
+        assert!(warning.contains("SignatureDoesNotMatch"), "{warning}");
         assert_eq!(
             probed.len(),
             2,
@@ -5321,10 +5450,12 @@ mod tests {
         assert!(probed.is_empty());
     }
 
+    /// A resolution both probes answered, so there is nothing to warn about.
     fn resolved(name: &str, kept_existing: bool) -> ResolvedName {
         ResolvedName {
             name: name.into(),
             kept_existing,
+            warning: None,
         }
     }
 
@@ -5357,26 +5488,224 @@ mod tests {
         assert_eq!(r, resolved("acme-dw-q", false));
     }
 
+    /// `resolve_resource_name` with a record of the names it probed, in order.
+    fn resolve_recording(
+        candidate: &str,
+        legacy: &str,
+        exists: impl Fn(&str) -> Result<bool, String>,
+    ) -> (ResolvedName, Vec<String>) {
+        let mut probed = Vec::new();
+        let chosen = resolve_resource_name(candidate, legacy, |n| {
+            probed.push(n.to_string());
+            exists(n)
+        });
+        (chosen, probed)
+    }
+
+    const DENIED: &str = "AccessDenied";
+
+    /// The whole point of #62's second line of defence: a probe that *failed*
+    /// is not a resource that *doesn't exist*. With nothing established about
+    /// either name, the plugin keeps the name already in use rather than
+    /// create a second resource beside one that may be live.
     #[test]
-    fn resolve_resource_name_treats_failed_checks_as_missing() {
-        // e.g. S3's 403 for another account's bucket, or a role scoped to the prefix.
-        let denied = |_: &str| Err::<bool, String>("AccessDenied".into());
-        assert_eq!(
-            resolve_resource_name("p-b", "b", denied),
-            resolved("p-b", false)
+    fn an_indeterminate_legacy_probe_never_creates_a_duplicate() {
+        let (chosen, probed) = resolve_recording("p-b", "b", |_| Err(DENIED.into()));
+        assert_eq!(chosen.name, "b", "the name the resource already had");
+        assert!(!chosen.kept_existing);
+        let warning = chosen.warning.expect("the operator is told");
+        assert!(
+            warning.contains("'p-b'") && warning.contains("'b'"),
+            "{warning}"
         );
-        let r = resolve_resource_name("p-b", "b", |n| {
+        assert!(warning.contains(DENIED), "{warning}");
+        assert_eq!(probed, ["p-b", "b"], "candidate first, then legacy");
+
+        // Same when only the legacy probe fails but the candidate's answer was
+        // itself indeterminate, e.g. a transient failure hitting both names.
+        let (chosen, _) = resolve_recording("p-b", "b", |n| {
             if n == "p-b" {
-                Err("AccessDenied".into())
+                Err("S3 GetBucketTagging HTTP error: connection reset".into())
+            } else {
+                Err(DENIED.into())
+            }
+        });
+        assert_eq!(chosen.name, "b");
+        assert!(chosen.warning.is_some());
+    }
+
+    /// The contract for a plugin role scoped to `<prefix>*`, which is why a
+    /// blanket fail-closed is wrong: the role *can* read the prefixed name and
+    /// *cannot* read the unprefixed one. A definitive `Ok(false)` on the
+    /// candidate is the evidence that the credentials work, so an
+    /// unanswerable legacy probe means "out of scope", not "broken", and the
+    /// prefix is adopted — with a warning naming the name that went
+    /// unchecked, since it is still a judgement call.
+    #[test]
+    fn a_prefix_scoped_role_still_adopts_the_prefix() {
+        let (chosen, probed) = resolve_recording("p-b", "b", |n| {
+            if n == "p-b" {
+                Ok(false) // in scope, and S3 says it isn't there
+            } else {
+                Err(DENIED.into()) // out of scope: the role can't look
+            }
+        });
+        assert_eq!(chosen.name, "p-b", "the prefix is adopted");
+        assert!(!chosen.kept_existing);
+        let warning = chosen.warning.expect("the unchecked name is surfaced");
+        assert!(warning.contains("'b'"), "{warning}");
+        assert!(warning.contains(DENIED), "{warning}");
+        assert_eq!(probed, ["p-b", "b"]);
+    }
+
+    /// An indeterminate candidate doesn't block anything on its own: the
+    /// caller's create is idempotent for resources we own, and a legacy name
+    /// the service accounts for either keeps the resource or frees the name.
+    #[test]
+    fn an_indeterminate_candidate_defers_to_whatever_the_legacy_probe_says() {
+        let (chosen, probed) = resolve_recording("p-b", "b", |n| {
+            if n == "p-b" {
+                Err(DENIED.into())
             } else {
                 Ok(true)
             }
         });
         assert_eq!(
-            r,
+            chosen,
             resolved("b", true),
-            "a failed candidate check still finds the old one"
+            "a resource we can see beats one we can't"
         );
+        assert_eq!(probed, ["p-b", "b"]);
+
+        let (chosen, _) = resolve_recording("p-b", "b", |n| {
+            if n == "p-b" {
+                Err(DENIED.into())
+            } else {
+                Ok(false)
+            }
+        });
+        assert_eq!(
+            chosen,
+            resolved("p-b", false),
+            "the legacy name is definitively free, so nothing can be duplicated"
+        );
+    }
+
+    /// Absence reaches the resolver differently from each service, and all
+    /// three must mean the same thing to it: `Ok(false)` for that service's
+    /// definitive not-found answer and `Err` for everything else. The clients
+    /// are `#[cfg(target_arch = "wasm32")]` so they can't be called here;
+    /// these closures restate their arms over the real error strings
+    /// (`is_missing_queue_error` is the client's own matcher), which pins the
+    /// contract both sides depend on.
+    #[test]
+    fn each_services_absence_creates_and_its_denial_does_not() {
+        type Classify = fn(&str) -> Result<bool, String>;
+        let services: [(&str, Classify, &str, &[&str]); 3] = [
+            (
+                // s3::bucket_exists
+                "S3",
+                |e| {
+                    if e.contains("NoSuchTagSet") {
+                        Ok(true)
+                    } else if e.contains("NoSuchBucket") {
+                        Ok(false)
+                    } else {
+                        Err(e.to_string())
+                    }
+                },
+                "S3 GetBucketTagging error 404 [NoSuchBucket]: The specified bucket does not exist",
+                &[
+                    "S3 GetBucketTagging error 403 [AccessDenied]: Access Denied",
+                    "S3 GetBucketTagging error 403 [SignatureDoesNotMatch]: ...",
+                    "S3 GetBucketTagging error 301 [PermanentRedirect]: ...",
+                    "S3 GetBucketTagging HTTP error: connection reset",
+                ],
+            ),
+            (
+                // sqs::queue_exists, via get_queue_url
+                "SQS",
+                |e| {
+                    if is_missing_queue_error(e) {
+                        Ok(false)
+                    } else {
+                        Err(e.to_string())
+                    }
+                },
+                "SQS error 400 [AWS.SimpleQueueService.NonExistentQueue]: ...",
+                &["SQS error 403 [AccessDenied]: ..."],
+            ),
+            (
+                // secretsmanager::secret_exists, via describe_secret
+                "Secrets Manager",
+                |e| {
+                    if e.contains("ResourceNotFoundException") {
+                        Ok(false)
+                    } else {
+                        Err(e.to_string())
+                    }
+                },
+                "Secrets Manager error 400 [ResourceNotFoundException]: ...",
+                &["Secrets Manager error 400 [AccessDeniedException]: ..."],
+            ),
+        ];
+
+        for (service, classify, not_found, denials) in services {
+            let (chosen, probed) = resolve_recording("p-r", "r", |_| classify(not_found));
+            assert_eq!(
+                chosen,
+                resolved("p-r", false),
+                "{service}: a definitive absence creates under the prefix"
+            );
+            assert_eq!(probed, ["p-r", "r"], "{service}");
+
+            for denial in denials {
+                let (chosen, _) = resolve_recording("p-r", "r", |_| classify(denial));
+                assert_eq!(
+                    chosen.name, "r",
+                    "{service}: {denial} must not name a new resource"
+                );
+                assert!(chosen.warning.is_some(), "{service}: {denial} is surfaced");
+            }
+        }
+
+        // The older SQS spelling is the same definitive answer.
+        assert!(is_missing_queue_error(
+            "SQS error 400 [QueueDoesNotExist]: ..."
+        ));
+    }
+
+    /// The probe budget the doc comment promises, which is also what keeps
+    /// reconciles cheap: nothing when the names are equal, one probe when the
+    /// candidate is there, two at most — ever.
+    #[test]
+    fn the_resolver_probes_at_most_twice_candidate_first() {
+        let (chosen, probed) = resolve_recording("p-b", "p-b", |_| {
+            panic!("an equal pair leaves nothing to resolve")
+        });
+        assert_eq!(chosen, resolved("p-b", false));
+        assert!(probed.is_empty());
+
+        // A caller with no legacy name passes an empty one. There is nothing
+        // to resolve against, and an empty name must never be the answer.
+        let (chosen, probed) = resolve_recording("p-b", "", |_| {
+            panic!("there is no legacy name to probe for")
+        });
+        assert_eq!(chosen, resolved("p-b", false));
+        assert!(probed.is_empty());
+
+        let (chosen, probed) = resolve_recording("p-b", "b", |_| Ok(true));
+        assert_eq!(chosen, resolved("p-b", false));
+        assert_eq!(probed, ["p-b"], "a present candidate ends it");
+
+        for exists in [
+            &(|_: &str| Ok(false)) as &dyn Fn(&str) -> Result<bool, String>,
+            &|_: &str| Err(DENIED.into()),
+            &|n: &str| if n == "b" { Ok(true) } else { Ok(false) },
+        ] {
+            let (_, probed) = resolve_recording("p-b", "b", exists);
+            assert_eq!(probed, ["p-b", "b"]);
+        }
     }
 
     #[test]

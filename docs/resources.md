@@ -236,8 +236,12 @@ annotations, and it's never added twice. For S3 buckets, the deprecated
 
 **Existing resources keep their names.** A queue, secret or bucket that was
 created before the prefix was set is found under its old name on refresh and
-reconcile, and keeps it. See
-[Scoping the plugin to a prefix](configuration.md#scoping-the-plugin-to-a-prefix).
+reconcile, and keeps it. If that lookup *fails* rather than answering — a
+denied read, a transport failure — the plugin keeps the unprefixed name and
+warns, rather than create a prefixed resource beside one that may be in use.
+See
+[Scoping the plugin to a prefix](configuration.md#scoping-the-plugin-to-a-prefix)
+for the full table.
 All resources are tagged; see [Resource tags](configuration.md#resource-tags).
 
 The `-rds` role suffix is historical: RDS was the first resource to create the role.

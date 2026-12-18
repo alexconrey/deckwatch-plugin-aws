@@ -134,7 +134,12 @@ pub fn ensure_bucket(
 /// resolution. HeadBucket doesn't work through extism's HTTP host function, so
 /// this reads the bucket's tags: success or `NoSuchTagSet` means it exists,
 /// `NoSuchBucket` means it doesn't, and anything else (e.g. 403 for another
-/// account's bucket) is an error, which callers treat as "doesn't exist".
+/// account's bucket, or a transport failure) is an error.
+///
+/// `Ok(false)` is reserved for S3's definitive answer, because
+/// `crate::resolve_resource_name` acts on it: it will create a differently
+/// named resource only when a probe said `Ok(false)`, never on an `Err`. Don't
+/// widen the `Ok(false)` arm to cover errors that merely look like absence.
 pub fn bucket_exists(bucket: &str, region: &str, creds: &AwsCredentials) -> Result<bool, String> {
     match s3_get(bucket, region, "tagging", creds, "GetBucketTagging") {
         Ok(_) => Ok(true),

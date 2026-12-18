@@ -95,6 +95,12 @@ pub fn delete_queue(queue_url: &str, creds: &AwsCredentials) -> Result<(), Strin
 
 /// Whether the queue exists, for `RESOURCE_NAME_PREFIX` name resolution.
 /// `name` is the configured name; the `.fifo` suffix is added as for creation.
+///
+/// `Ok(false)` means SQS said the queue does not exist
+/// (`NonExistentQueue`/`QueueDoesNotExist`, mapped by `get_queue_url`);
+/// anything else, `AccessDenied` included, is an `Err`.
+/// `crate::resolve_resource_name` relies on that split: it creates a
+/// differently named queue only on `Ok(false)`, never on an `Err`.
 pub fn queue_exists(name: &str, fifo: bool, creds: &AwsCredentials) -> Result<bool, String> {
     get_queue_url(&crate::canonical_queue_name(name, fifo), creds).map(|info| info.is_some())
 }

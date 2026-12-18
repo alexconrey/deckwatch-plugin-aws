@@ -7,6 +7,38 @@ history.
 
 ## [Unreleased]
 
+### Fixed
+- **A failed existence check no longer counts as "the resource doesn't
+  exist".** `resolve_resource_name` probes the prefixed name and then the
+  unprefixed one to decide which a queue, secret or bucket should use, and
+  flattened both probes with `unwrap_or(false)` — so a denied, redirected or
+  unauthenticated probe was indistinguishable from an empty account. That is
+  what turned #62's signing bug into real infrastructure: both probes returned
+  an error, both were read as "absent", and setting `RESOURCE_NAME_PREFIX`
+  created empty double-prefixed buckets beside four buckets in use. The
+  signing bug is fixed in 0.8.3; this fixes the fail-open behind it, so the
+  next transient or permission failure can't do the same thing.
+
+  The two probes are now handled according to what a wrong answer costs. A
+  wrong answer on the prefixed name is cheap, because every create the plugin
+  makes is idempotent for resources it owns, so an unanswerable probe there
+  still means "not confirmed", as before. A wrong answer on the unprefixed
+  name creates a *differently named* duplicate next to a resource that may be
+  live, which nothing undoes — so that name is only ruled out when the service
+  says so (`NoSuchBucket`, `NonExistentQueue`, `ResourceNotFoundException`),
+  never on an error. When neither probe can answer, the plugin keeps the name
+  already in use, doesn't apply the prefix, and warns. Scoping the plugin's
+  role to `<prefix>*`, which makes the unprefixed lookup fail by design, still
+  adopts the prefix: the prefixed probe answers, and that is the
+  discriminator. The full table is in
+  [configuration.md](docs/configuration.md#scoping-the-plugin-to-a-prefix).
+
+  Unchanged: equal name pairs (including every `BUCKET_PREFIX` pair) are still
+  resolved without any probe, the probe order is still prefixed-then-
+  unprefixed, and there are still at most two probes per resource. A caller
+  with no unprefixed name to resolve against now short-circuits the same way,
+  so an empty name can never be the one chosen.
+
 ## [0.8.3] - 2026-12-15
 
 ### Upgrade notes
