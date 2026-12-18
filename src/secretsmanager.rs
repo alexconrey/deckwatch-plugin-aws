@@ -78,6 +78,11 @@ pub fn schedule_delete_secret(
 }
 
 /// Whether the secret exists, for `RESOURCE_NAME_PREFIX` name resolution.
+///
+/// `Ok(false)` means Secrets Manager answered `ResourceNotFoundException`;
+/// anything else, `AccessDenied` included, is an `Err`.
+/// `crate::resolve_resource_name` relies on that split: it creates a
+/// differently named secret only on `Ok(false)`, never on an `Err`.
 pub fn secret_exists(secret_name: &str, creds: &AwsCredentials) -> Result<bool, String> {
     describe_secret(secret_name, creds).map(|found| found.is_some())
 }

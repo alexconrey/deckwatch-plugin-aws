@@ -49,6 +49,12 @@ GovCloud regions:
 - **IAM permissions.** Every call is allowed, so these tests can't show that the
   documented [plugin IAM policy](../docs/configuration.md#plugin-iam-permissions)
   is complete.
+- **A lookup that fails instead of answering.** Following from the two above,
+  moto never answers `AccessDenied` or `403 SignatureDoesNotMatch`, so nothing
+  here can exercise what the plugin does when an existence probe can't answer
+  — the case that decides whether `RESOURCE_NAME_PREFIX` creates a duplicate.
+  The host tests around `resolve_resource_name` in `src/lib.rs` are the only
+  coverage of that contract, and the only place to add more.
 - **Required members the AWS SDKs would add.** moto accepted the `CreateSecret`
   body that GovCloud rejected for having no `ClientRequestToken`. The host
   tests on `create_secret_body` and the other request builders in `src/lib.rs`
